@@ -20,6 +20,7 @@ use std::time::Duration;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Workbench,
+    Toolbox,
     Engine,
     Glossary,
     Quality,
@@ -94,6 +95,15 @@ pub struct TranslatorApp {
     pub plugin_infos: Vec<PluginInfo>,
     pub plugin_msg: Option<String>,
     pub pending_import: Option<AppConfig>,
+
+    // ---- 工具箱（Rust 原生插件能力） ----
+    pub tool_dir_input: Entity<InputState>,
+    pub tool_trans_input: Entity<InputState>,
+    pub pending_tool_dir: Option<String>,
+    pub pending_tool_trans: Option<String>,
+    pub tool_running: bool,
+    pub tool_msg: Option<String>,
+    pub tool_logs: Vec<String>,
 
     // ---- 质量检测 ----
     pub quality_issues: Vec<Issue>,
@@ -402,6 +412,14 @@ impl TranslatorApp {
                 .placeholder("输出文件后缀")
                 .default_value(config.output_suffix.clone())
         });
+        let tool_dir_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("游戏根目录，如 D:\\Games\\MyGame")
+        });
+        let tool_trans_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("译文 JSON（内嵌/写回时使用，可选自动发现 ManualTransFile.json）")
+        });
 
         let mut app = Self {
             page: Page::Workbench,
@@ -445,6 +463,13 @@ impl TranslatorApp {
             plugin_infos: plugin_list,
             plugin_msg: None,
             pending_import: None,
+            tool_dir_input,
+            tool_trans_input,
+            pending_tool_dir: None,
+            pending_tool_trans: None,
+            tool_running: false,
+            tool_msg: None,
+            tool_logs: Vec::new(),
             quality_issues: Vec::new(),
             quality_msg: None,
             dark_mode: config.dark_mode,
@@ -1231,6 +1256,356 @@ impl TranslatorApp {
         cx.notify();
     }
 
+    // ==================== 工具箱（Rust 原生插件） ====================
+
+    pub fn choose_tool_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择游戏根目录".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.pending_tool_dir = Some(path.display().to_string());
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub fn choose_tool_translation(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择译文 JSON 文件".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update(cx, |app, cx| {
+                        app.pending_tool_trans = Some(path.display().to_string());
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn tool_root(&self, cx: &App) -> Result<PathBuf, String> {
+        let raw = self.tool_dir_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return Err("请先填写或选择游戏目录".into());
+        }
+        let p = PathBuf::from(&raw);
+        if !p.is_dir() {
+            return Err(format!("游戏目录不存在：{}", p.display()));
+        }
+        Ok(p)
+    }
+
+    fn tool_translation(&self, cx: &App) -> Result<Option<PathBuf>, String> {
+        let raw = self.tool_trans_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        let p = PathBuf::from(&raw);
+        if !p.is_file() {
+            return Err(format!("译文 JSON 不存在：{}", p.display()));
+        }
+        Ok(Some(p))
+    }
+
+    fn run_tool_task<F>(&mut self, title: &str, work: F, cx: &mut Context<Self>)
+    where
+        F: FnOnce() -> Result<String, String> + Send + 'static,
+    {
+        if self.tool_running {
+            return;
+        }
+        let title = title.to_string();
+        self.tool_running = true;
+        self.tool_msg = Some(format!("正在{title}..."));
+        self.tool_logs = vec![format!("▶ {title}")];
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.rt.spawn(async move {
+            let result = tokio::task::spawn_blocking(work)
+                .await
+                .unwrap_or_else(|e| Err(format!("后台任务异常：{e}")));
+            let _ = tx.send(result);
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await.unwrap_or_else(|_| Err("后台任务已中断".to_string()));
+            let title_for_ui = title.clone();
+            let _ = this.update(cx, |app, cx| {
+                app.tool_running = false;
+                match result {
+                    Ok(msg) => {
+                        app.tool_msg = Some(format!("{title_for_ui}完成"));
+                        for line in msg.lines() {
+                            app.tool_logs.push(line.to_string());
+                        }
+                        app.push_log(LogLevel::Success, format!("工具箱 · {title_for_ui}完成"));
+                    }
+                    Err(e) => {
+                        app.tool_msg = Some(format!("{title_for_ui}失败：{e}"));
+                        app.tool_logs.push(format!("✖ {e}"));
+                        app.push_log(LogLevel::Warn, format!("工具箱 · {title_for_ui}失败：{e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn tool_detect(&mut self, cx: &mut Context<Self>) {
+        let root = match self.tool_root(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.run_tool_task("识别游戏引擎", move || {
+            let mut lines = Vec::new();
+            match mtool_plugins::extract::detect_engine(&root) {
+                Some((name, kind)) => lines.push(format!("提取器识别：{name}（{kind}）")),
+                None => lines.push("提取器识别：未识别到 Unity / RPG Maker MV/MZ".to_string()),
+            }
+            let cands = mtool_plugins::localize::autodetect(&root);
+            if cands.is_empty() {
+                lines.push("万能本地化自动检测：无候选引擎".to_string());
+            } else {
+                for c in cands.iter().take(5) {
+                    lines.push(format!("万能本地化候选：{}（{:.0}%）— {}", c.engine, c.score * 100.0, c.reasons.join("；")));
+                }
+            }
+            Ok(lines.join("\n"))
+        }, cx);
+    }
+
+    pub fn tool_extract_text(&mut self, cx: &mut Context<Self>) {
+        let root = match self.tool_root(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.run_tool_task("提取游戏文本", move || {
+            let out = root.join("_mtool_output").join("extracted.json");
+            let (ex, path) = mtool_plugins::extract::extract_to_file(&root, &out, &Default::default(), None)?;
+            let mut lines = vec![
+                format!("引擎：{}", ex.engine),
+                format!("提取行数：{}", ex.lines.len()),
+                format!("扫描文件：{}", ex.stat.files_scanned),
+                format!("输出文件：{}", path.display()),
+            ];
+            if !ex.stat.errors.is_empty() {
+                lines.push(format!("警告：{} 条（{}）", ex.stat.errors.len(), ex.stat.errors.iter().take(3).cloned().collect::<Vec<_>>().join("；")));
+            }
+            Ok(lines.join("\n"))
+        }, cx);
+    }
+
+    pub fn tool_universal_extract(&mut self, cx: &mut Context<Self>) {
+        let root = match self.tool_root(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.run_tool_task("万能本地化提取", move || {
+            let opts = mtool_plugins::localize::LocalizeOptions::default();
+            let outcome = mtool_plugins::localize::extract(&root, "auto", &opts)?;
+            let out_dir = root.join("_mtool_output");
+            std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建输出目录失败：{e}"))?;
+            let out = out_dir.join("universal_template.json");
+            let content = serde_json::to_string_pretty(&serde_json::Value::Object(outcome.entries.clone()))
+                .map_err(|e| e.to_string())?;
+            std::fs::write(&out, content).map_err(|e| format!("写入模板失败：{e}"))?;
+            Ok(format!(
+                "引擎：{}\n条目数：{}\n扫描文件：{}\n输出模板：{}\n提示：翻译该 JSON 后点击「万能写回」",
+                outcome.engine,
+                outcome.entries.len(),
+                outcome.files,
+                out.display()
+            ))
+        }, cx);
+    }
+
+    pub fn tool_embed_rpgmaker(&mut self, cx: &mut Context<Self>) {
+        let root = match self.tool_root(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let trans = match self.tool_translation(cx) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                self.tool_msg = Some("请选择翻译后的 MTool JSON 文件".into());
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.run_tool_task("RPG Maker 内嵌汉化", move || {
+            let dict = mtool_plugins::embed::load_trans_dict(&trans, true)?;
+            let matches = mtool_plugins::embed::scan_rpgmaker(&root, &dict)?;
+            if matches.is_empty() {
+                return Ok("没有找到可写回匹配的 RPG Maker JSON 文本".to_string());
+            }
+            let (files, total) = mtool_plugins::embed::embed_rpgmaker_all(&root, &dict, &matches)?;
+            Ok(format!(
+                "备份目录：{}\n写回文件：{}\n替换条目：{}",
+                root.join(mtool_plugins::embed::BACKUP_DIR).display(),
+                files,
+                total
+            ))
+        }, cx);
+    }
+
+    pub fn tool_restore_rpgmaker(&mut self, cx: &mut Context<Self>) {
+        let root = match self.tool_root(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.run_tool_task("恢复 RPG Maker 备份", move || {
+            let n = mtool_plugins::embed::restore_rpgmaker(&root)?;
+            Ok(if n == 0 {
+                "未找到 _data_backup 备份，无需恢复".to_string()
+            } else {
+                format!("已恢复原始文件：{n} 个")
+            })
+        }, cx);
+    }
+
+    pub fn tool_xunity_deploy(&mut self, cx: &mut Context<Self>) {
+        let root = match self.tool_root(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let trans = match self.tool_translation(cx) {
+            Ok(t) => t,
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.run_tool_task("部署 XUnity 并注入汉化", move || {
+            let tpl = mtool_plugins::embed::find_xunity_template(None)
+                .ok_or_else(|| "未找到 xunity_template 模板目录".to_string())?;
+            let mut logs: Vec<String> = vec![format!("模板目录：{}", tpl.display())];
+            let ok = mtool_plugins::embed::deploy_inject_launch(
+                &root,
+                trans.as_deref(),
+                &tpl,
+                false,
+                &mut |s| logs.push(s.to_string()),
+            );
+            if ok {
+                Ok(logs.join("\n"))
+            } else {
+                Err(logs.join(" | "))
+            }
+        }, cx);
+    }
+
+    pub fn tool_launch_game(&mut self, cx: &mut Context<Self>) {
+        let root = match self.tool_root(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.run_tool_task("启动游戏", move || {
+            let mut logs = Vec::new();
+            if mtool_plugins::embed::launch_game(&root, &mut |s| logs.push(s.to_string())) {
+                Ok(logs.join("\n"))
+            } else {
+                Err(logs.join(" | "))
+            }
+        }, cx);
+    }
+
+    pub fn tool_universal_inject(&mut self, cx: &mut Context<Self>) {
+        let root = match self.tool_root(cx) {
+            Ok(r) => r,
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        let trans = match self.tool_translation(cx) {
+            Ok(Some(p)) => p,
+            Ok(None) => {
+                self.tool_msg = Some("请选择译文 JSON 文件".into());
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.tool_msg = Some(e);
+                cx.notify();
+                return;
+            }
+        };
+        self.run_tool_task("万能本地化写回", move || {
+            let out_dir = root.join("_mtool_output").join("localized");
+            let opts = mtool_plugins::localize::LocalizeOptions::default();
+            let outcome = mtool_plugins::localize::inject(&root, "auto", &trans, Some(&out_dir), &opts)?;
+            let mut lines = vec![
+                format!("引擎：{}", outcome.engine),
+                format!("输出目录：{}", outcome.out_dir),
+                format!("处理文件：{}", outcome.files),
+                format!("替换条目：{}", outcome.replaced),
+            ];
+            if let Some(n) = outcome.dll_replaced {
+                lines.push(format!("DLL #US 原位覆写：{n}"));
+            }
+            if let Some(n) = outcome.blob_replaced {
+                lines.push(format!("资源前缀原位覆写：{n}"));
+            }
+            if let Some(n) = outcome.text_replaced {
+                lines.push(format!("文本文件回写：{n}"));
+            }
+            if !outcome.errors.is_empty() {
+                lines.push(format!("警告：{} 条（{}）", outcome.errors.len(), outcome.errors.iter().take(3).cloned().collect::<Vec<_>>().join("；")));
+            }
+            Ok(lines.join("\n"))
+        }, cx);
+    }
+
     pub fn clear_logs(&mut self, cx: &mut Context<Self>) {
         self.logs.clear();
         cx.notify();
@@ -1312,6 +1687,7 @@ impl TranslatorApp {
 pub fn page_title(page: Page) -> &'static str {
     match page {
         Page::Workbench => "工作台",
+        Page::Toolbox => "工具箱",
         Page::Engine => "引擎配置",
         Page::Glossary => "术语表",
         Page::Quality => "质量检测",
@@ -1322,6 +1698,7 @@ pub fn page_title(page: Page) -> &'static str {
 pub fn page_icon_text(page: Page) -> &'static str {
     match page {
         Page::Workbench => "◧",
+        Page::Toolbox => "⚒",
         Page::Engine => "◇",
         Page::Glossary => "≡",
         Page::Quality => "✓",

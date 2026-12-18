@@ -112,6 +112,7 @@ fn palette(dark: bool) -> Colors {
 fn page_subtitle(page: Page) -> &'static str {
     match page {
         Page::Workbench => "导入 MTool JSON，配置翻译流水线并实时监控进度",
+        Page::Toolbox => "原生 Rust 插件：文本提取、内嵌汉化、XUnity 注入与万能本地化",
         Page::Engine => "管理翻译引擎、凭据与连接参数",
         Page::Glossary => "维护术语对照，翻译时自动注入相关条目",
         Page::Quality => "扫描译文质量问题，并进行语义校准",
@@ -393,12 +394,19 @@ impl Render for TranslatorApp {
         if let Some(cfg) = self.pending_import.take() {
             self.apply_config_to_ui(window, cfg, cx);
         }
+        if let Some(path) = self.pending_tool_dir.take() {
+            self.tool_dir_input.update(cx, |s, cx| s.set_value(path, window, cx));
+        }
+        if let Some(path) = self.pending_tool_trans.take() {
+            self.tool_trans_input.update(cx, |s, cx| s.set_value(path, window, cx));
+        }
 
         let c = palette(self.dark_mode);
         let page = self.page;
 
         let body: AnyElement = match page {
             Page::Workbench => self.render_workbench(c, cx).into_any_element(),
+            Page::Toolbox => self.render_toolbox(c, cx).into_any_element(),
             Page::Engine => self.render_engine(c, cx).into_any_element(),
             Page::Glossary => self.render_glossary(c, cx).into_any_element(),
             Page::Quality => self.render_quality(c, cx).into_any_element(),
@@ -506,7 +514,7 @@ impl Render for TranslatorApp {
                                     .py_4()
                                     .child(div().px_3().pb_2().text_size(px(10.)).text_color(c.faint).child("工作区导航"))
                                     .children(
-                                        [Page::Workbench, Page::Engine, Page::Glossary, Page::Quality, Page::Settings]
+                                        [Page::Workbench, Page::Toolbox, Page::Engine, Page::Glossary, Page::Quality, Page::Settings]
                                             .into_iter()
                                             .enumerate()
                                             .map(|(idx, p)| {
@@ -1884,6 +1892,186 @@ impl TranslatorApp {
             )
     }
 
+    fn render_toolbox(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+        let action_btn = |id: &'static str, label: &'static str, primary: bool, disabled: bool, cx: &mut Context<Self>, f: fn(&mut TranslatorApp, &mut Context<Self>)| {
+            let btn = if primary { Button::new(id).primary() } else { Button::new(id).outline() };
+            btn.small().label(label).disabled(disabled).on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
+        };
+        let running = self.tool_running;
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            // 顶部横幅
+            .child(
+                hero_card(c)
+                    .child(glow(220., c.glow_a, 300., 560.))
+                    .child(glow(140., c.glow_b, 280., 760.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(icon_tile("⚒", c.accent, c.accent2, c))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(div().text_size(px(17.)).font_weight(FontWeight::BOLD).text_color(c.text).child("Rust 原生工具箱"))
+                                    .child(div().text_size(px(12.)).text_color(c.muted).child("原 Python 插件已全部重写为 Rust：提取 / 内嵌汉化 / XUnity 注入 / 万能本地化与 XP3，全部在后台线程执行。")),
+                            )
+                            .child(div().flex_1())
+                            .child(badge("提取器", c.accent, c.accent_soft, c))
+                            .child(badge("RPG 内嵌", c.accent2, c.accent2.opacity(0.12), c))
+                            .child(badge("XUnity", c.cyan, c.cyan.opacity(0.12), c))
+                            .child(badge("XP3", c.success, c.success.opacity(0.12), c)),
+                    ),
+            )
+            // 输入路径卡
+            .child(
+                card(c)
+                    .child(section_head("▤", "游戏目录", Some("选择游戏根目录；提取结果默认写入 _mtool_output，内嵌/写回操作会自动处理备份与原位覆写"), c))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_end()
+                            .gap_3()
+                            .child(field("游戏根目录（Unity / RPG Maker / 文本游戏均可）", Input::new(&self.tool_dir_input).w_full(), c))
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Button::new("tool-choose-dir").outline().small().label("选择目录")
+                                        .on_click(cx.listener(|this, _, _, cx| this.choose_tool_dir(cx))),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_end()
+                            .gap_3()
+                            .child(field("译文 JSON（RPG 内嵌 / XUnity 注入 / 万能写回时使用）", Input::new(&self.tool_trans_input).w_full(), c))
+                            .child(
+                                div().flex_shrink_0().child(
+                                    Button::new("tool-choose-trans").outline().small().label("选择 JSON")
+                                        .on_click(cx.listener(|this, _, _, cx| this.choose_tool_translation(cx))),
+                                ),
+                            ),
+                    )
+                    .child(faint("说明：原 Python 版依赖的 UnityPy / AssetRipper / pylivemaker 与第三方 SExtractor 规则未随迁，Rust 版内置引擎覆盖 Unity / RPGMV / JSON / CSV / TXT / Krkr_Reg 与未加密 XP3。", c)),
+            )
+            // 三大工具卡
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap_5()
+                    .child(
+                        card(c)
+                            .flex_1()
+                            .min_w_0()
+                            .child(section_head("⌕", "识别与提取", Some("识别引擎类型，提取游戏内可翻译文本"), c))
+                            .child(
+                                div().flex().flex_col().gap_3()
+                                    .child(
+                                        div().flex().flex_row().gap_2().flex_wrap()
+                                            .child(action_btn("tool-detect", "识别引擎", true, running, cx, |a, cx| a.tool_detect(cx)))
+                                            .child(action_btn("tool-extract-text", "文本提取", false, running, cx, |a, cx| a.tool_extract_text(cx)))
+                                            .child(action_btn("tool-univ-extract", "万能提取", false, running, cx, |a, cx| a.tool_universal_extract(cx))),
+                                    )
+                                    .child(faint("文本提取 → _mtool_output/extracted.json；万能提取 → _mtool_output/universal_template.json", c)),
+                            ),
+                    )
+                    .child(
+                        card(c)
+                            .flex_1()
+                            .min_w_0()
+                            .child(section_head("⇄", "内嵌与写回", Some("RPG Maker 译文写回与万能本地化写回"), c))
+                            .child(
+                                div().flex().flex_col().gap_3()
+                                    .child(
+                                        div().flex().flex_row().gap_2().flex_wrap()
+                                            .child(action_btn("tool-embed-rpg", "RPG 内嵌汉化", true, running, cx, |a, cx| a.tool_embed_rpgmaker(cx)))
+                                            .child(action_btn("tool-restore-rpg", "恢复备份", false, running, cx, |a, cx| a.tool_restore_rpgmaker(cx)))
+                                            .child(action_btn("tool-univ-inject", "万能写回", false, running, cx, |a, cx| a.tool_universal_inject(cx))),
+                                    )
+                                    .child(faint("RPG 首次写回前自动备份到 _data_backup；万能写回输出到 _mtool_output/localized", c)),
+                            ),
+                    )
+                    .child(
+                        card(c)
+                            .flex_1()
+                            .min_w_0()
+                            .child(section_head("▶", "Unity XUnity", Some("部署 BepInEx / AutoTranslator、注入译文并启动"), c))
+                            .child(
+                                div().flex().flex_col().gap_3()
+                                    .child(
+                                        div().flex().flex_row().gap_2().flex_wrap()
+                                            .child(action_btn("tool-xunity", "部署并注入", true, running, cx, |a, cx| a.tool_xunity_deploy(cx)))
+                                            .child(action_btn("tool-launch", "启动游戏", false, running, cx, |a, cx| a.tool_launch_game(cx))),
+                                    )
+                                    .child(faint("模板来自 plugins/xunity_template；非 ASCII 路径自动创建 junction 兼容入口", c)),
+                            ),
+                    ),
+            )
+            // 输出面板
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded(px(16.))
+                    .border_1()
+                    .border_color(c.term_border)
+                    .bg(c.term_bg)
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(dot(if self.tool_running { c.warn } else { c.success }))
+                            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.term_text).child("输出日志"))
+                            .child(div().flex_1())
+                            .child(div().text_size(px(11.)).text_color(c.term_muted).child(self.tool_msg.clone().unwrap_or_else(|| "等待操作".into()))),
+                    )
+                    .child(div().h(px(1.)).w_full().bg(rgb(0xffffff).opacity(0.07)))
+                    .child(
+                        div()
+                            .id("tool-log-scroll")
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .w_full()
+                            .h(px(190.))
+                            .overflow_y_scroll()
+                            .font_family("Consolas")
+                            .text_size(px(11.5))
+                            .children(if self.tool_logs.is_empty() {
+                                Some(div().text_color(c.term_muted).child("暂无输出 · 在上方选择工具开始执行").into_any_element())
+                            } else {
+                                None
+                            })
+                            .children(self.tool_logs.iter().cloned().map(|line| {
+                                let color = if line.starts_with('✖') || line.contains("[错误]") {
+                                    c.error
+                                } else if line.starts_with('▶') || line.contains("[提示]") {
+                                    c.cyan
+                                } else {
+                                    c.term_text
+                                };
+                                div().text_color(color).child(line)
+                            })),
+                    ),
+            )
+    }
+
     fn render_settings(&mut self, _window: &mut Window, c: Colors, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
@@ -1982,7 +2170,7 @@ impl TranslatorApp {
                                     .child(section_head("⚙", "插件管理", None, c))
                                     .child(Button::new("refresh-plugins").ghost().small().label("刷新").on_click(cx.listener(|this, _, _, cx| this.refresh_plugins(cx)))),
                             )
-                            .child(hint("原生命令插件：plugins/<目录>/plugin.json 声明 id/name/kind(engine|tool)/command/args/timeout_secs；引擎插件走 stdin/stdout JSON 协议，旧版 .py 插件仅展示。", c))
+                            .child(hint("全部插件均为 Rust 原生可执行文件：plugins/<目录>/plugin.json 声明 id/name/kind(engine|tool)/command/args/timeout_secs；示例引擎走 stdin/stdout JSON 协议，「工具箱」页可直接调用提取、内嵌与万能本地化。", c))
                             .children(self.plugin_msg.clone().map(|msg| hint(msg, c)))
                             .child(
                                 div()
@@ -2072,7 +2260,7 @@ impl TranslatorApp {
                             )
                             .child(hint("使用 Rust 与 GPUI（gpui-kit）重写自 Python 版 MTool-Translator-K。", c))
                             .child(hint("13 种内置引擎 + 命令插件引擎：谷歌、必应、MyMemory、百度、有道、DeepL、Azure、腾讯、阿里、IBM Watson、OpenAI 兼容、Gemini、Ollama、插件引擎。", c))
-                            .child(faint("原 Python 版 MTool-Translator.py、plugins/ 与 CF-Worker代理/ 保留在仓库中作为参考。", c)),
+                            .child(faint("原 Python 插件已全部重构为 Rust（mtool-plugins：提取 / 内嵌 / XUnity / 万能本地化 / XP3），不再依赖 Python 运行时。", c)),
                     ),
             )
     }

@@ -1,0 +1,1 @@
+{"id":"example_engine","name":"示例插件引擎","version":"1.0.0","description":"Rust 示例翻译引擎：stdin 一行 JSON → stdout {\"translation\":\"...\"}","kind":"engine","command":"mtool-plugin-example.exe","args":[],"timeout_secs":60}

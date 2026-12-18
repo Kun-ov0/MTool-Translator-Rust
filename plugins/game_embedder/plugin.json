@@ -1,0 +1,1 @@
+{"id":"game_embedder","name":"内嵌汉化与 XUnity 注入","version":"1.0.0","description":"RPG Maker 译文写回/备份恢复，Unity XUnity AutoTranslator 部署、注入与启动","kind":"tool","command":"mtool-plugin-embed.exe","args":[],"timeout_secs":300}

@@ -1,6 +1,6 @@
 ﻿[workspace]
 resolver = "3"
-members = ["crates/mtool-core", "crates/mtool-app", "src-gpui"]
+members = ["crates/mtool-core", "crates/mtool-app", "crates/mtool-plugins", "src-gpui"]
 default-members = ["src-gpui"]
 
 [workspace.package]

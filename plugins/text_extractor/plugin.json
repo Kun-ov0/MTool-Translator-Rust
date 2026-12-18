@@ -1,0 +1,1 @@
+{"id":"text_extractor","name":"Unity / RPG Maker 文本提取","version":"1.0.0","description":"提取 Unity 与 RPG Maker MV/MZ 文本，支持多种导出格式与质量过滤","kind":"tool","command":"mtool-plugin-extract.exe","args":[],"timeout_secs":300}

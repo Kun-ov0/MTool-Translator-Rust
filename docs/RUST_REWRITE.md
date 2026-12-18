@@ -10,15 +10,16 @@
 |---|---|---|
 | `crates/mtool-core` | 领域层：MTool JSON 文档、跳过规则、占位符保护/还原、批量切分与编号解析、翻译缓存、模型价格估算、提示词、13 种翻译引擎、译文质量评分（`quality.rs`）、LLM 精修消息与校验（`refine.rs`）、Embedding 智能免翻（`embed_skip.rs`） | reqwest(rustls)、tokio、serde、regex、hmac/sha 等，**不依赖 UI** |
 | `crates/mtool-app` | 编排层：`AppConfig` 持久化（DPAPI 加密密钥）、术语表检索、翻译任务调度（并发/重试/断点续译/暂停取消/进度事件 + 双引擎 A/B 并行 + LLM 精修阶段 + Embedding 免翻过滤） | mtool-core、tokio、futures、base64、windows-sys |
-| `src-gpui` | 界面层：`TranslatorApp` 视图、五个页面（工作台 / 引擎配置 / 术语表 / 质量检测 / 设置）、原生文件选择、异步事件回填 | gpui-kit 1.0、mtool-app |
-| `plugins/`、`CF-Worker代理/` | 原样保留：RPGMaker/Unity 文本提取回填脚本、XUnity 运行时模板、Cloudflare Worker 谷歌/必应代理 | Python / JS，与 Rust 版互不依赖 |
-| `MTool-Translator.py` | 原 Python 版，作为行为参考保留，尚未删除 | Python 3.13 |
+| `crates/mtool-plugins` | 原生插件库 + 4 个可执行文件：示例翻译引擎、Unity/RPG Maker 文本提取、RPG Maker 内嵌汉化与 XUnity 注入、万能本地化（Unity/RPGMV/JSON/CSV/TXT/Krkr）、纯 Rust XP3 解包/打包 | serde、serde_json、regex、encoding_rs、flate2、md-5，**不依赖 Python** |
+| `src-gpui` | 界面层：`TranslatorApp` 视图、六个页面（工作台 / 工具箱 / 引擎配置 / 术语表 / 质量检测 / 设置）、原生文件选择、异步事件回填 | gpui-kit 1.0、mtool-app、mtool-plugins |
+| `plugins/` | Rust 插件清单与可执行文件、XUnity 运行时模板（`xunity_template`）；旧 Python 插件已移除 | Rust 插件 / 模板资产 |
+| `CF-Worker代理/`、`MTool-Translator.py` | 原样保留：Cloudflare Worker 谷歌/必应代理；原 Python 版主程序作为行为参考 | JS / Python，与 Rust 版互不依赖 |
 
 ## 2. 目录结构
 
 ```
 .
-├── Cargo.toml                 # workspace: mtool-core / mtool-app / mtool-translator
+├── Cargo.toml                 # workspace: mtool-core / mtool-app / mtool-plugins / mtool-translator
 ├── rust-toolchain.toml        # 固定 nightly（gpui-pre-macros 依赖未稳定的标准库特性）
 ├── crates/
 │   ├── mtool-core/src/
@@ -39,14 +40,21 @@
 │   │       ├── gemini.rs      # Google Gemini generateContent
 │   │       ├── ollama.rs      # Ollama（复用 /v1 OpenAI 兼容端点）
 │   │       └── traditional.rs # 谷歌、必应、MyMemory、百度、有道、DeepL、Azure、腾讯(TC3)、阿里(RPC)、IBM Watson
-│   └── mtool-app/
-│       ├── src/config.rs      # AppConfig（双引擎/精修/Embedding 配置，DPAPI 加密密钥）
-│       ├── src/runner.rs      # spawn_job(_with)、JobControl、JobEvent、双引擎分片、精修阶段、Embedding 过滤
-│       └── tests/runner_integration.rs  # mock 引擎集成测试（单引擎/批量/缓存/双引擎/精修/取消）
+│   ├── mtool-app/
+│   │   ├── src/config.rs      # AppConfig（双引擎/精修/Embedding 配置，DPAPI 加密密钥）
+│   │   ├── src/runner.rs      # spawn_job(_with)、JobControl、JobEvent、双引擎分片、精修阶段、Embedding 过滤
+│   │   └── tests/runner_integration.rs  # mock 引擎集成测试（单引擎/批量/缓存/双引擎/精修/取消）
+│   └── mtool-plugins/src/
+│       ├── text.rs            # TextQualityFilter（严格/标准/激进）、译文清洗/解码、合法文本判断
+│       ├── extract.rs         # Unity / RPG Maker 提取核心 + 9 种导出格式 + meta
+│       ├── embed.rs           # RPG Maker JSON 写回/黑名单/备份恢复、XUnity 部署/注入/启动/junction
+│       ├── localize.rs        # 万能本地化：探测/提取/写回、Unity 多通道扫描、DLL #US 堆、RPGMV/JSON/CSV/TXT/Krkr
+│       ├── xp3.rs             # 纯 Rust XP3 解包/打包（zlib + adler32、防 zip-slip、拒绝加密档）
+│       └── bin/               # example_engine / extract / embed / localizer 四个 CLI
 └── src-gpui/src/
     ├── main.rs                # tokio runtime、gpui_kit::application、主题与窗口
-    ├── app.rs                 # TranslatorApp 状态、订阅、任务控制、测试连接、文件摘要、质量检测
-    └── views.rs               # Render 实现与五个页面
+    ├── app.rs                 # TranslatorApp 状态、订阅、任务控制、测试连接、文件摘要、质量检测、工具箱任务
+    └── views.rs               # Render 实现与六个页面（含 Rust 原生工具箱）
 ```
 
 ## 3. 数据流
@@ -88,7 +96,7 @@
 | 术语表 | ✅ | `原文=译文` 行格式，按文本匹配注入 |
 | 测试连接 | ✅ | 引擎配置页按钮，20 秒超时提示 |
 | 密钥 DPAPI 加密 | ✅ | Windows `CryptProtectData`，`enc:`+base64 存储；兼容读取旧明文 |
-| 插件系统（原版动态加载 Python 插件） | ✅（改协议） | Rust 版不内嵌 Python 解释器：`plugins/<目录>/plugin.json` 清单式外部命令插件（engine/tool），引擎插件经 stdin/stdout JSON 协议接入并出现在引擎下拉框「插件: 名称」；旧版 `*.py` 插件仅识别展示，由原 Python 版或外部 Python 运行 |
+| 插件系统（原版动态加载 Python 插件） | ✅（全部 Rust 化） | 原 Python 插件已全部重写进 `crates/mtool-plugins` 并编译为 4 个原生 exe：示例引擎（stdin/stdout JSON）、文本提取（Unity/RPG Maker，9 种导出）、内嵌汉化与 XUnity（RPG 写回/备份恢复、BepInEx 部署、译文注入、启动、junction）、万能本地化（Unity/RPGMV/JSON/CSV/TXT/Krkr + XP3）。主界面「工具箱」页直接调用库函数，插件目录通过 `plugin.json` 清单统一发现并在引擎下拉框提供「插件: 名称」 |
 | 语义校准（embedding 源译相似度扫描） | ✅ | `semantic.rs`：汉字简化映射预筛 + Ollama Embedding（0.75×余弦 + 0.25×汉字匹配度）；仅报告 0.40 ≤ 相似度 < 阈值（默认 0.75）；质量页可手动扫描，工作台开启后翻译流程自动执行并将疑似条目强制送精修 |
 | Prompt Cache 身份/预热/统计 | ✅ | `prompt.rs` + `engine/openai.rs`：同一任务 A/B 共享 `prompt_cache_key`/`X-Session-ID`（DeepSeek/TokenHub），64-token 前缀对齐标定（探针 + 对齐填充池），翻译前自动预热，引擎页「缓存预热」手动按钮；`CacheStats` 实时命中率/读写 tokens 汇总到进度与完成汇总 |
 | Ollama 模型预热 | ✅ | 任务前 `/api/chat` 设置 `keep_alive=5m`、`num_predict=1` |
@@ -115,13 +123,13 @@ cargo build
 # 直接运行
 cargo run
 
-# 运行核心与编排层单元测试
-cargo test -p mtool-core -p mtool-app
+# 运行核心、编排与插件单元测试
+cargo test -p mtool-core -p mtool-app -p mtool-plugins
 
-# 发布构建（target\release\mtool-translator.exe）
-cargo build --release
+# 发布构建（主程序 + 工作区全部 Rust 插件 exe）
+cargo build --release --workspace
 
-# 打包发布（复制 exe 到 Release\ 并生成 zip 绿色包，含插件模板/文档/安装脚本）
+# 打包发布（复制主程序与 4 个插件 exe、清单、XUnity 模板到 Release\ 并生成 zip 绿色包）
 pwsh -File packaging\make_release.ps1 -SkipBuild
 ```
 
@@ -135,32 +143,28 @@ pwsh -File packaging\make_release.ps1 -SkipBuild
 - **术语表**：多行编辑器，实时统计解析条目数。
 - **质量检测**：对当前输入文件执行 `detect_issues`，展示问题总数与逐条「原因 / 原文 / 译文」；「语义校准扫描」按钮对已译条目做汉字预检 + Embedding 相似度扫描，按相似度升序列出疑似误译/未译条目。
 - **高级流程**（工作台内）：双引擎 A/B 开关与引擎 B 端点/并发/批量；LLM 精修开关、阈值、并发、独立 LLM 配置与提示词；Embedding 免翻开关、Ollama 地址、模型与阈值。运行进度显示 A/B 统计与 Prompt Cache 命中率/读写 tokens。
-- **设置**：深色/浅色模式（顶栏切换按钮与设置页开关均自动保存）、输出后缀；语义校准开关/Ollama 地址/模型/阈值；WebHook URL 与类型；配置脱敏导出与导入；检查更新与打开发布页；插件列表（原生命令插件与旧版 Python 插件）及刷新；存储位置与版本信息。
+- **工具箱**：选择/填写游戏根目录与可选译文 JSON，一键调用 Rust 原生插件：识别引擎（Unity/RPG Maker 与万能本地化候选评分）、文本提取、万能提取（生成 `_mtool_output/universal_template.json`）、RPG 内嵌汉化、恢复备份、万能写回、部署 XUnity 并注入、启动游戏；底部深色终端风格输出面板显示进度与结果日志。
+- **设置**：深色/浅色模式（顶栏切换按钮与设置页开关均自动保存）、输出后缀；语义校准开关/Ollama 地址/模型/阈值；WebHook URL 与类型；配置脱敏导出与导入；检查更新与打开发布页；插件列表（Rust 原生命令插件）及刷新；存储位置与版本信息。
 
-## 8. 插件协议（Rust 版）
+## 8. 原生插件（全部 Rust 化）
 
-`plugins/<目录>/plugin.json` 示例：
+原 `plugins/` 下的 Python 插件（`example_plugin.py`、`extract_unity_rpgmaker.py`、`embed_rpgmaker_xunity.py`、`MTool_GameLocalization_EXE_clean/` 及 `插件.7z` 旧包）已全部移除，统一重构为 `crates/mtool-plugins` 库与 4 个原生 exe，并由 `plugins/<目录>/plugin.json` 清单发现：
 
-```json
-{
-  "id": "my_engine",
-  "name": "我的翻译引擎",
-  "version": "1.0.0",
-  "description": "可选说明",
-  "kind": "engine",
-  "command": "python",
-  "args": ["my_engine.py"],
-  "timeout_secs": 60
-}
-```
+| 插件 | 可执行文件 | 能力 |
+|---|---|---|
+| 示例插件引擎 | `mtool-plugin-example.exe` | stdin 一行 JSON `{"action":"translate","text":"..."}` → stdout `{"translation":"【示例译文】..."}`；支持 ping |
+| Unity / RPG Maker 文本提取 | `mtool-plugin-extract.exe` | 自动检测 Unity/RPG Maker MV/MZ；RPG 事件指令与数据库字段；Unity StreamingAssets/Resources/资产长度前缀/深度扫描；9 种导出格式 + meta |
+| 内嵌汉化与 XUnity 注入 | `mtool-plugin-embed.exe` | RPG Maker JSON 递归写回（字段黑名单、`_data_backup` 备份/恢复、分行字典）；XUnity 模板部署、`_ManualTranslations.txt`（UTF-8 BOM）注入、启动游戏、非 ASCII 路径 junction 兼容入口 |
+| 万能本地化与 XP3 | `mtool-plugin-localizer.exe` | 引擎探测与提取/写回：Unity（文本文件 + 长度前缀 + UTF-8/UTF-16 run + Managed DLL `#US` 堆 + 资源前缀等长覆写）、RPGMV、JSON、CSV、TXT、Krkr_Reg（`.ks/.tjs` + 未加密 XP3 解包扫描与重新打包） |
 
-- 插件目录查找顺序：环境变量 `MTOOL_PLUGIN_DIR` → exe 同级 `plugins/` → exe 上级 `plugins/` → 当前目录 `plugins/` → 仓库根 `plugins/`；也支持根级 `*.plugin.json`。
+- 插件目录查找顺序：环境变量 `MTOOL_PLUGIN_DIR` → exe 同级 `plugins/` → exe 上级 `plugins/` → 当前目录 `plugins/` → 仓库根 `plugins/`；也支持根级 `*.plugin.json`。命令名优先在插件目录、主程序同级及其 `plugins/` 下解析。
 - `kind = "engine"`：进程启动后从 stdin 读取一行 JSON `{"action":"translate","text":"...","source_lang":"ja","target_lang":"zh-CN"}`，向 stdout 输出 `{"translation":"..."}`（或 `{"error":"..."}`）。
-- `kind = "tool"`：按 `command args... --input <输入文件> --output <输出文件>` 执行并返回输出摘要。
-- 旧版 Python 插件（`init_plugin` / 翻译类）只列出并标注「旧版 Python」，需原 Python 版或外部 Python 运行；原版 tkinter GUI 插件不兼容 GPUI。
+- `kind = "tool"`：按 CLI 参数执行并返回输出摘要；主界面的「工具箱」页则直接调用库函数（后台线程），无需经过子进程。
+- 能力范围说明：原 Python 万能本地化依赖的外部后端 UnityPy / AssetRipper / pylivemaker，以及第三方 SExtractor 的 38 个引擎脚本未迁移；Rust 版以内置的 Unity/RPGMV/JSON/CSV/TXT/Krkr_Reg 引擎与纯 Rust XP3 实现替代，覆盖未加密 XP3，遇到加密档会明确报错。
+- 兼容性：扫描器仍可识别用户自行放入的旧版 `.py` 插件并标记「旧版 Python」，但不再随包分发。
 
 ## 9. 已知差距 / 后续路线
 
-1. 旧版 Python 插件（`extract_unity_rpgmaker.py`、`embed_rpgmaker_xunity.py`、XP3 解包套件等 tkinter GUI 工具）不在 Rust 版进程内加载，需改写为 `plugin.json` 命令插件或继续使用原 Python 版。
+1. 万能本地化未移植 UnityPy / AssetRipper / pylivemaker 外部后端及 SExtractor 第三方引擎脚本（Rust 版内置 6 个引擎 + XP3 未加密档），复杂 Unity 资源包仍需外部工具预处理。
 2. Windows 可执行文件图标/版本资源（manifest / rc.exe）尚未嵌入；以随包 manifest 与安装脚本替代。
 3. 暂停/断点续译的界面自动化集成测试可继续补充；安装包（MSI/Inno Setup）可作为后续增强，目前提供 zip 绿色包 + `install.ps1`。

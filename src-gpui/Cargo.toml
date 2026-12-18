@@ -12,6 +12,8 @@ path = "src/main.rs"
 gpui-kit.workspace = true
 mtool-core = { path = "../crates/mtool-core" }
 mtool-app = { path = "../crates/mtool-app" }
+mtool-plugins = { path = "../crates/mtool-plugins" }
+serde_json.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
 chrono.workspace = true

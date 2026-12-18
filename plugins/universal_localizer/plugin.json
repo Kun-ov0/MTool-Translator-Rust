@@ -1,0 +1,1 @@
+{"id":"universal_localizer","name":"万能本地化与 XP3 工具","version":"1.0.0","description":"Unity/RPGMV/JSON/CSV/TXT/Krkr 文本提取与写回，纯 Rust XP3 解包/打包","kind":"tool","command":"mtool-plugin-localizer.exe","args":[],"timeout_secs":300}

@@ -1,4 +1,4 @@
-//! 插件系统：扫描 `plugins/` 目录，加载原生命令插件（`plugin.json` 清单）与识别旧版 Python 插件。
+//! 插件系统：扫描 `plugins/` 目录，加载统一命令插件（`plugin.json` 清单）。
 //!
 //! Rust 版不再内嵌 Python 解释器，因此采用语言无关的「外部命令协议」：
 //! - 插件清单 `plugins/<目录>/plugin.json`（或 `plugins/<name>.plugin.json`）：
@@ -19,8 +19,8 @@
 //!   进程向 stdout 输出 JSON `{"translation":"..."}`（或 `{"error":"..."}`）。
 //! - tool 插件协议：执行 `command args... --input <输入文件> --output <输出文件>`，输出文本显示在日志中。
 //!
-//! 旧版 Python 插件（`init_plugin` / 翻译类）仍保留在 `plugins/`，但只能由原 Python 版或外部 Python 运行，
-//! 插件页会列出它们并给出说明。
+//! 原有 Python 插件已全部用 Rust 重写为原生可执行文件，随 `plugins/<目录>/` 分发；
+//! 扫描器仍兼容识别用户自行放入的旧版 `.py` 插件并提示迁移。
 
 use crate::engine::{EngineConfig, SingleRequest, Translator};
 use crate::error::{EngineError, EngineResult};
@@ -218,9 +218,44 @@ pub fn find_manifest(id: &str) -> Option<PluginManifest> {
 }
 
 /// 执行功能插件（`tool` 类型），返回进程输出摘要。
+/// 解析插件可执行文件：优先清单同目录 / 主程序同级，其次回退到原始命令名。
+pub fn resolve_command(command: &str) -> PathBuf {
+    let raw = PathBuf::from(command);
+    if raw.is_absolute() || command.contains('/') || command.contains('\\') {
+        return raw;
+    }
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    let pdir = plugin_dir();
+    candidates.push(pdir.join(command));
+    if let Ok(rd) = std::fs::read_dir(&pdir) {
+        let mut subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        subs.sort();
+        for sub in subs {
+            candidates.push(sub.join(command));
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(command));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("plugins").join(command));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join(command));
+    }
+    for c in candidates {
+        if c.is_file() {
+            return c;
+        }
+    }
+    raw
+}
+
 pub fn run_tool_plugin(manifest: &PluginManifest, input: Option<&str>, output: Option<&str>) -> Result<String, String> {
     let dir = plugin_dir();
-    let mut cmd = Command::new(&manifest.command);
+    let mut cmd = Command::new(resolve_command(&manifest.command));
     cmd.args(&manifest.args);
     if let Some(i) = input {
         cmd.arg("--input").arg(i);
@@ -263,7 +298,7 @@ impl CommandTranslator {
 fn run_command_translate(m: &PluginManifest, text: &str, source: &str, target: &str) -> EngineResult<String> {
     use std::io::Write;
     let dir = plugin_dir();
-    let mut cmd = Command::new(&m.command);
+    let mut cmd = Command::new(resolve_command(&m.command));
     cmd.args(&m.args);
     cmd.current_dir(&dir)
         .stdin(Stdio::piped())
@@ -382,7 +417,7 @@ pub fn manifest_template(id: &str, name: &str, kind: PluginKind) -> String {
         PluginKind::Tool => "tool",
     };
     format!(
-        "{{\n  \"id\": \"{}\",\n  \"name\": \"{}\",\n  \"version\": \"1.0.0\",\n  \"description\": \"自定义插件\",\n  \"kind\": \"{}\",\n  \"command\": \"python\",\n  \"args\": [\"plugin.py\"],\n  \"timeout_secs\": 60\n}}\n",
+        "{{\n  \"id\": \"{}\",\n  \"name\": \"{}\",\n  \"version\": \"1.0.0\",\n  \"description\": \"自定义插件\",\n  \"kind\": \"{}\",\n  \"command\": \"mtool-plugin-example.exe\",\n  \"args\": [],\n  \"timeout_secs\": 60\n}}\n",
         id, name, kind_str
     )
 }

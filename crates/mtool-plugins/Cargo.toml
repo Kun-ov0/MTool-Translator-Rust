@@ -1,0 +1,34 @@
+[package]
+name = "mtool-plugins"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MTool Translator 的原生 Rust 游戏本地化插件（提取 / 内嵌 / 万能本地化 / 示例引擎）"
+
+[lib]
+name = "mtool_plugins"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mtool-plugin-example"
+path = "src/bin/example_engine.rs"
+
+[[bin]]
+name = "mtool-plugin-extract"
+path = "src/bin/extract.rs"
+
+[[bin]]
+name = "mtool-plugin-embed"
+path = "src/bin/embed.rs"
+
+[[bin]]
+name = "mtool-plugin-localizer"
+path = "src/bin/localizer.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+encoding_rs = "0.8"
+flate2 = "1"
+md-5 = "0.10"

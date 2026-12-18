@@ -7,9 +7,9 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     if (-not $SkipBuild) {
-        Write-Host '==> cargo build --release'
-        cargo build --release
-        if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed' }
+        Write-Host '==> cargo build --release --workspace'
+        cargo build --release --workspace
+        if ($LASTEXITCODE -ne 0) { throw 'cargo build --release --workspace failed' }
     }
 
     $cargoToml = Get-Content -Raw (Join-Path $root 'Cargo.toml')
@@ -17,7 +17,7 @@ try {
 
     $releaseDir = Join-Path $root 'Release'
     $srcExe = Join-Path $root 'target\release\mtool-translator.exe'
-    if (-not (Test-Path -LiteralPath $srcExe)) { throw "未找到 $srcExe，请先执行 cargo build --release" }
+    if (-not (Test-Path -LiteralPath $srcExe)) { throw "未找到 $srcExe，请先执行 cargo build --release --workspace" }
     New-Item -ItemType Directory -Force -Path $releaseDir | Out-Null
 
     # 1) 单 exe 同步到 Release 根目录
@@ -31,35 +31,30 @@ try {
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
     Copy-Item -LiteralPath $srcExe -Destination (Join-Path $dist 'mtool-translator.exe') -Force
 
-    # 插件模板（原生命令插件协议）
-    $tplDir = Join-Path $dist 'plugins\example_engine'
-    New-Item -ItemType Directory -Force -Path $tplDir | Out-Null
-    @'
-{
-  "id": "example_engine",
-  "name": "示例插件引擎",
-  "version": "1.0.0",
-  "description": "外部命令插件示例：读取 stdin 一行 JSON，向 stdout 输出 {\"translation\":\"...\"}",
-  "kind": "engine",
-  "command": "python",
-  "args": ["example_engine.py"],
-  "timeout_secs": 60
-}
-'@ | Set-Content -LiteralPath (Join-Path $tplDir 'plugin.json') -Encoding UTF8
-    @'
-import json
-import sys
-
-def main():
-    line = sys.stdin.readline()
-    req = json.loads(line)
-    text = req.get("text", "")
-    # TODO: 在这里调用你自己的翻译逻辑
-    print(json.dumps({"translation": "[译]" + text}, ensure_ascii=False))
-
-if __name__ == "__main__":
-    main()
-'@ | Set-Content -LiteralPath (Join-Path $tplDir 'example_engine.py') -Encoding UTF8
+    # Rust 原生插件（示例引擎 / 文本提取 / 内嵌汉化 / 万能本地化）+ XUnity 模板
+    $pluginSrc = Join-Path $root 'plugins'
+    $pluginsDist = Join-Path $dist 'plugins'
+    New-Item -ItemType Directory -Force -Path $pluginsDist | Out-Null
+    $pluginMap = @(
+        @{ Dir = 'example_engine'; Exe = 'mtool-plugin-example.exe' },
+        @{ Dir = 'text_extractor'; Exe = 'mtool-plugin-extract.exe' },
+        @{ Dir = 'game_embedder'; Exe = 'mtool-plugin-embed.exe' },
+        @{ Dir = 'universal_localizer'; Exe = 'mtool-plugin-localizer.exe' }
+    )
+    foreach ($item in $pluginMap) {
+        $dstDir = Join-Path $pluginsDist $item.Dir
+        New-Item -ItemType Directory -Force -Path $dstDir | Out-Null
+        $built = Join-Path $root ('target\release\' + $item.Exe)
+        if (-not (Test-Path -LiteralPath $built)) { throw "未找到 $built，请先执行 cargo build --release --workspace" }
+        Copy-Item -LiteralPath $built -Destination (Join-Path $dstDir $item.Exe) -Force
+        $manifest = Join-Path $pluginSrc (Join-Path $item.Dir 'plugin.json')
+        if (-not (Test-Path -LiteralPath $manifest)) { throw "未找到插件清单 $manifest" }
+        Copy-Item -LiteralPath $manifest -Destination (Join-Path $dstDir 'plugin.json') -Force
+    }
+    $tplSrc = Join-Path $pluginSrc 'xunity_template'
+    if (Test-Path -LiteralPath $tplSrc) {
+        Copy-Item -LiteralPath $tplSrc -Destination (Join-Path $pluginsDist 'xunity_template') -Recurse -Force
+    }
 
     # 文档
     $docsDir = Join-Path $dist 'docs'
@@ -76,8 +71,9 @@ MTool Translator v$version (Rust + GPUI 重构版, Windows x64)
    %LOCALAPPDATA%\Programs\MTool-Translator 安装并创建桌面/开始菜单快捷方式，
    同时在当前用户注册表登记卸载项（可从「设置 -> 应用」卸载）。
 3. 配置保存在 %APPDATA%\MTool-Translator\config.json（API Key 经 Windows DPAPI 加密）。
-4. 自定义插件：在 exe 同级 plugins\<目录>\plugin.json 声明外部命令插件，
-   引擎插件 protocol：stdin {"action":"translate","text":"...","source_lang":"ja","target_lang":"zh-CN"}
+4. 原生插件：plugins\ 下已内置 4 个 Rust 插件（示例引擎、文本提取、内嵌汉化/XUnity、万能本地化与 XP3），
+   主界面「工具箱」页可直接调用；如需自写命令插件，在 plugins\<目录>\plugin.json 声明即可。
+   引擎插件协议：stdin {"action":"translate","text":"...","source_lang":"ja","target_lang":"zh-CN"}
    stdout {"translation":"..."}。详见 docs\RUST_REWRITE.md。
 "@ | Set-Content -LiteralPath (Join-Path $dist 'README.txt') -Encoding UTF8
 
