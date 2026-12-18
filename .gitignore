@@ -39,3 +39,8 @@ dist/
 build_exe.bat
 打包*.bat
 *.zip
+# Rust / Cargo
+target/
+
+/Release/
+

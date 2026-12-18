@@ -1,0 +1,17 @@
+﻿[package]
+name = "mtool-translator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "mtool-translator"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit.workspace = true
+mtool-core = { path = "../crates/mtool-core" }
+mtool-app = { path = "../crates/mtool-app" }
+tokio.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true

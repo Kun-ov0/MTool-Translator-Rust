@@ -1,0 +1,166 @@
+# MTool Translator — Rust + GPUI 重构说明
+
+本文档记录从 Python 单文件版（`MTool-Translator.py`，7700+ 行）到 Rust 工作区 + GPUI（gpui-kit 1.0）的完整重构：目录结构、模块职责、能力对照、构建方式与已知差距。
+
+## 1. 为什么这样分层
+
+参考 Argus 的分层方式，把「纯领域逻辑」「用例编排」「界面」拆成三个 crate，界面不直接碰 HTTP 与文件解析，领域层不依赖 GPUI：
+
+| Crate / 目录 | 职责 | 依赖 |
+|---|---|---|
+| `crates/mtool-core` | 领域层：MTool JSON 文档、跳过规则、占位符保护/还原、批量切分与编号解析、翻译缓存、模型价格估算、提示词、13 种翻译引擎、译文质量评分（`quality.rs`）、LLM 精修消息与校验（`refine.rs`）、Embedding 智能免翻（`embed_skip.rs`） | reqwest(rustls)、tokio、serde、regex、hmac/sha 等，**不依赖 UI** |
+| `crates/mtool-app` | 编排层：`AppConfig` 持久化（DPAPI 加密密钥）、术语表检索、翻译任务调度（并发/重试/断点续译/暂停取消/进度事件 + 双引擎 A/B 并行 + LLM 精修阶段 + Embedding 免翻过滤） | mtool-core、tokio、futures、base64、windows-sys |
+| `src-gpui` | 界面层：`TranslatorApp` 视图、五个页面（工作台 / 引擎配置 / 术语表 / 质量检测 / 设置）、原生文件选择、异步事件回填 | gpui-kit 1.0、mtool-app |
+| `plugins/`、`CF-Worker代理/` | 原样保留：RPGMaker/Unity 文本提取回填脚本、XUnity 运行时模板、Cloudflare Worker 谷歌/必应代理 | Python / JS，与 Rust 版互不依赖 |
+| `MTool-Translator.py` | 原 Python 版，作为行为参考保留，尚未删除 | Python 3.13 |
+
+## 2. 目录结构
+
+```
+.
+├── Cargo.toml                 # workspace: mtool-core / mtool-app / mtool-translator
+├── rust-toolchain.toml        # 固定 nightly（gpui-pre-macros 依赖未稳定的标准库特性）
+├── crates/
+│   ├── mtool-core/src/
+│   │   ├── text.rs            # 占位符保护/还原、is_code_or_noise、should_skip_translation、detect_lang
+│   │   ├── document.rs        # MtoolDocument 读写、Unity 模式识别、译文质量检测 detect_issues
+│   │   ├── batch.rs           # prepare_batches、parse_batch_result（编号/多行/标签块解析）
+│   │   ├── prompt.rs          # 系统提示词、单条/批量消息构造、no_think_fields（关闭思考模式）
+│   │   ├── cache.rs           # 跨会话翻译缓存与污染条目清理
+│   │   ├── pricing.rs         # 模型价格表与费用估算
+│   │   ├── quality.rs         # assess_quality 译文质量评分（0-100 + 扣分原因）
+│   │   ├── refine.rs          # 精修提示词/单条批量消息构造、clean_refine_leak、refine_accepts
+│   │   ├── embed_skip.rs      # EmbeddingFilter（Ollama /api/embeddings 余弦相似度免翻）
+│   │   ├── lang.rs            # 语言代码与显示名
+│   │   ├── error.rs           # EngineError + ErrorKind 分类（auth/rate_limit/timeout/network…）
+│   │   └── engine/
+│   │       ├── mod.rs         # Translator trait（translate / translate_batch / complete）、EngineKind、EngineConfig、注册表与预设
+│   │       ├── openai.rs      # OpenAI 兼容 Chat Completions（translate + complete 通用对话补全）
+│   │       ├── gemini.rs      # Google Gemini generateContent
+│   │       ├── ollama.rs      # Ollama（复用 /v1 OpenAI 兼容端点）
+│   │       └── traditional.rs # 谷歌、必应、MyMemory、百度、有道、DeepL、Azure、腾讯(TC3)、阿里(RPC)、IBM Watson
+│   └── mtool-app/
+│       ├── src/config.rs      # AppConfig（双引擎/精修/Embedding 配置，DPAPI 加密密钥）
+│       ├── src/runner.rs      # spawn_job(_with)、JobControl、JobEvent、双引擎分片、精修阶段、Embedding 过滤
+│       └── tests/runner_integration.rs  # mock 引擎集成测试（单引擎/批量/缓存/双引擎/精修/取消）
+└── src-gpui/src/
+    ├── main.rs                # tokio runtime、gpui_kit::application、主题与窗口
+    ├── app.rs                 # TranslatorApp 状态、订阅、任务控制、测试连接、文件摘要、质量检测
+    └── views.rs               # Render 实现与五个页面
+```
+
+## 3. 数据流
+
+```
+选择文件 → MtoolDocument::load → 统计/Unity 模式识别
+        → spawn_job（tokio 任务）
+             ├─ 跳过规则过滤（should_skip_translation）
+             ├─ 断点进度合并（<文件名>.progress.json）
+             ├─ Embedding 智能免翻过滤（可选，Ollama 向量相似度）
+             ├─ 缓存命中（translation_cache.json）
+             ├─ 翻译阶段：单引擎 或 双引擎 A/B（偶数→A，奇数→B，各自并发与批量）
+             │    ├─ protect_text → 引擎 translate / translate_batch（含退避重试） → restore_text
+             │    └─ 写入内存 map / 缓存 / 滚动上下文
+             ├─ 精修阶段（可选）：assess_quality 筛低分 → Translator::complete 批量精修 → refine_accepts 采纳
+             ├─ JobEvent（Log/Started/Phase/Progress/RefineProgress/Finished/Failed）→ mpsc → GPUI 视图刷新
+             └─ 保存进度、缓存与 <名称>.translated.json
+```
+
+## 4. 与 Python 版的能力对照
+
+| 能力 | 状态 | 说明 |
+|---|---|---|
+| MTool ManualTransFile.json 读取/输出 | ✅ | 保持扁平 `{原文: 译文}` 格式与 `_mtool_meta`；输出剔除跳过项 |
+| Unity 乱码跳过模式 | ✅ | `_mtool_meta.engine == "unity"` 或特征码计数 |
+| 跳过规则（数字/URL/路径/邮箱/占位符/标识符/全大写缩写/Unity 扩展等） | ✅ | 已移植主要规则，忽略测试保留文本 |
+| 占位符保护与还原（含全角/半角括号变体、缺失换行补齐、字面标记冲突处理） | ✅ | 见 `text.rs` 与单元测试 |
+| 引擎：谷歌/必应/MyMemory/百度/有道/DeepL/Azure/腾讯/阿里/IBM Watson/OpenAI 兼容/Gemini/Ollama | ✅ | 共 13 种，密钥/模型/Base URL/代理池可在「引擎配置」页设置 |
+| LLM 系统提示、滚动上下文、术语注入、关闭思考模式字段 | ✅ | 系统提示词按语言方向拼接，逐字节稳定，利于前缀缓存 |
+| 批量翻译（编号输出解析与降级逐条） | ✅ | `batch.rs` + `runner.rs::run_batch` |
+| 并发、重试退避、429 分类、暂停/继续/取消 | ✅ | `JobControl` + `AtomicBool`/`Notify` |
+| 断点续译与持久化翻译缓存（污染条目清理） | ✅ | 进度文件与缓存均为 JSON |
+| 费用预估（字符→token 粗估 + 模型价格表） | ✅ | 启动前在「读取统计」展示预估费用 |
+| 译文质量检测（换行丢失/过短/拒绝模式/占位符丢失/未译残留） | ✅ | `detect_issues` + 「质量检测」页展示问题列表 |
+| 译文质量评分（`_assess_quality`） | ✅ | `quality.rs::assess_quality`，精修筛选与界面共用 |
+| LLM 精修阶段（低分筛选、单条/批量、上下文参考、采纳校验、降级重试） | ✅ | `refine.rs` + `runner.rs::run_refine_phase`；独立精修 LLM 配置或回退主引擎 |
+| 双引擎 A/B 奇偶分片并行 | ✅ | 独立引擎 B 配置/并发/批量，进度上报 A/B 各自成功与失败数 |
+| Embedding 智能免翻（Ollama /api/embeddings + 样本余弦相似度） | ✅ | `embed_skip.rs`；开关/地址/模型/阈值可在界面配置 |
+| 术语表 | ✅ | `原文=译文` 行格式，按文本匹配注入 |
+| 测试连接 | ✅ | 引擎配置页按钮，20 秒超时提示 |
+| 密钥 DPAPI 加密 | ✅ | Windows `CryptProtectData`，`enc:`+base64 存储；兼容读取旧明文 |
+| 插件系统（原版动态加载 Python 插件） | ✅（改协议） | Rust 版不内嵌 Python 解释器：`plugins/<目录>/plugin.json` 清单式外部命令插件（engine/tool），引擎插件经 stdin/stdout JSON 协议接入并出现在引擎下拉框「插件: 名称」；旧版 `*.py` 插件仅识别展示，由原 Python 版或外部 Python 运行 |
+| 语义校准（embedding 源译相似度扫描） | ✅ | `semantic.rs`：汉字简化映射预筛 + Ollama Embedding（0.75×余弦 + 0.25×汉字匹配度）；仅报告 0.40 ≤ 相似度 < 阈值（默认 0.75）；质量页可手动扫描，工作台开启后翻译流程自动执行并将疑似条目强制送精修 |
+| Prompt Cache 身份/预热/统计 | ✅ | `prompt.rs` + `engine/openai.rs`：同一任务 A/B 共享 `prompt_cache_key`/`X-Session-ID`（DeepSeek/TokenHub），64-token 前缀对齐标定（探针 + 对齐填充池），翻译前自动预热，引擎页「缓存预热」手动按钮；`CacheStats` 实时命中率/读写 tokens 汇总到进度与完成汇总 |
+| Ollama 模型预热 | ✅ | 任务前 `/api/chat` 设置 `keep_alive=5m`、`num_predict=1` |
+| WebHook 通知（generic / 钉钉 / 企业微信） | ✅ | `webhook.rs`；任务结束按配置 URL 与类型 POST 通知，失败仅告警不中断 |
+| 检查更新 | ✅ | `update.rs`：GitHub Releases API + 版本号比较；设置页展示最新版本/发布说明并可打开浏览器 |
+| 配置导入/导出（脱敏） | ✅ | 导出时 API Key 替换为 `***`；导入时 `***` 自动保留当前密钥 |
+| 打包发布 | ✅ | `packaging/make_release.ps1`：构建 exe → 打包含插件模板/文档/安装脚本的 zip 到 `Release\`；exe 同步复制到 `Release\mtool-translator.exe` |
+
+## 5. 安全性上的改进与注意点
+
+- **不再把密钥放进程目录**：配置位于 `%APPDATA%\MTool-Translator\config.json`，不会被误提交到仓库。Windows 下 `engine.api_key`、`engine_b.api_key`、`refine_llm_api_key` 保存前用 DPAPI（`CryptProtectData`）加密并加 `enc:` 前缀，仅当前 Windows 用户可解密；旧版明文配置可直接读取。
+- **恢复 TLS 校验**：Rust 版使用 `rustls-tls`（默认校验证书），去掉了 Python 版全局 `CERT_NONE` 的做法；仅允许用户显式配置代理池 URL。
+- **错误日志不打印密钥**：引擎错误只保留状态码与响应片段（截断 300 字符），日志仅展示译文片段。
+- **历史提交中的 `auto_config.json` 仍需轮换密钥**（与原分析一致，与本次重构无关）。
+
+## 6. 构建与运行
+
+前置：Rust 工具链（`rustup` 已安装 `nightly`，`rust-toolchain.toml` 会自动选中）、Windows MSVC 构建工具与 Windows SDK。
+
+```powershell
+# 调试构建
+cargo build
+
+# 直接运行
+cargo run
+
+# 运行核心与编排层单元测试
+cargo test -p mtool-core -p mtool-app
+
+# 发布构建（target\release\mtool-translator.exe）
+cargo build --release
+
+# 打包发布（复制 exe 到 Release\ 并生成 zip 绿色包，含插件模板/文档/安装脚本）
+pwsh -File packaging\make_release.ps1 -SkipBuild
+```
+
+> 说明：gpui-kit 1.0.0 依赖的 `gpui-pre-macros` 使用了 nightly 才稳定的标准库 API，所以当前 stable 1.98 无法编译；`rust-toolchain.toml` 固定了 `nightly`。若后续 stable 1.100+ 可用，可改回 stable 并删除该文件。
+
+## 7. 界面说明
+
+- **整体布局（v2.1 视觉重设计）**：左侧 212px 导航栏（品牌标识、当前引擎状态）；顶栏显示页面标题、副标题与引擎/运行状态徽章；工作台改为「左侧配置 + 右侧 320px 任务与日志」双栏布局，任务卡包含大号百分比、进度条、统计磁贴、成功/失败/跳过/缓存/速率、A/B 与 Prompt Cache 信息及操作按钮；统一 12px 圆角卡片、8px 内嵌子面板、单一靛蓝强调色与中性灰表面，浅色/深色两套配色。
+- **工作台**：选择/输入 JSON 路径 → 读取统计（总数、已译、待译、跳过、字符数、跳过模式、预估费用）；选择语言与引擎；设置并发/重试/分段/批量翻译及占位符保护、缓存、断点续译；开始/暂停/继续/停止；进度条与速率/ETA/失败数/缓存命中/字符/用时；运行日志（最多保留 400 行显示、2000 行缓冲）。
+- **引擎配置**：切换引擎自动载入默认 Base URL/模型/推荐并发；填写 API Key、API ID、模型、Base URL、可选邮箱、超时、CF Worker 代理池；「测试连接」发送 `Hello, world!` 验证；「缓存预热」对 Ollama 预加载模型或对 DeepSeek/TokenHub 预热 Prompt Cache；引擎下拉框末尾追加原生命令插件引擎「插件: 名称」。
+- **术语表**：多行编辑器，实时统计解析条目数。
+- **质量检测**：对当前输入文件执行 `detect_issues`，展示问题总数与逐条「原因 / 原文 / 译文」；「语义校准扫描」按钮对已译条目做汉字预检 + Embedding 相似度扫描，按相似度升序列出疑似误译/未译条目。
+- **高级流程**（工作台内）：双引擎 A/B 开关与引擎 B 端点/并发/批量；LLM 精修开关、阈值、并发、独立 LLM 配置与提示词；Embedding 免翻开关、Ollama 地址、模型与阈值。运行进度显示 A/B 统计与 Prompt Cache 命中率/读写 tokens。
+- **设置**：深色/浅色主题、输出后缀；语义校准开关/Ollama 地址/模型/阈值；WebHook URL 与类型；配置脱敏导出与导入；检查更新与打开发布页；插件列表（原生命令插件与旧版 Python 插件）及刷新；存储位置与版本信息。
+
+## 8. 插件协议（Rust 版）
+
+`plugins/<目录>/plugin.json` 示例：
+
+```json
+{
+  "id": "my_engine",
+  "name": "我的翻译引擎",
+  "version": "1.0.0",
+  "description": "可选说明",
+  "kind": "engine",
+  "command": "python",
+  "args": ["my_engine.py"],
+  "timeout_secs": 60
+}
+```
+
+- 插件目录查找顺序：环境变量 `MTOOL_PLUGIN_DIR` → exe 同级 `plugins/` → exe 上级 `plugins/` → 当前目录 `plugins/` → 仓库根 `plugins/`；也支持根级 `*.plugin.json`。
+- `kind = "engine"`：进程启动后从 stdin 读取一行 JSON `{"action":"translate","text":"...","source_lang":"ja","target_lang":"zh-CN"}`，向 stdout 输出 `{"translation":"..."}`（或 `{"error":"..."}`）。
+- `kind = "tool"`：按 `command args... --input <输入文件> --output <输出文件>` 执行并返回输出摘要。
+- 旧版 Python 插件（`init_plugin` / 翻译类）只列出并标注「旧版 Python」，需原 Python 版或外部 Python 运行；原版 tkinter GUI 插件不兼容 GPUI。
+
+## 9. 已知差距 / 后续路线
+
+1. 旧版 Python 插件（`extract_unity_rpgmaker.py`、`embed_rpgmaker_xunity.py`、XP3 解包套件等 tkinter GUI 工具）不在 Rust 版进程内加载，需改写为 `plugin.json` 命令插件或继续使用原 Python 版。
+2. Windows 可执行文件图标/版本资源（manifest / rc.exe）尚未嵌入；以随包 manifest 与安装脚本替代。
+3. 暂停/断点续译的界面自动化集成测试可继续补充；安装包（MSI/Inno Setup）可作为后续增强，目前提供 zip 绿色包 + `install.ps1`。

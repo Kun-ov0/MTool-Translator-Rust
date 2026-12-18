@@ -6,6 +6,8 @@
 
 MTool-Translator 用于处理游戏、视觉小说等项目的大量 JSON 文本，将 **LLM API、本地模型与翻译服务**统一到一个翻译流程中。
 
+> **Rust + GPUI 重构版（v2.0）**：仓库现已包含基于 Rust 与 [gpui-kit](https://gpui-kit.com/) 1.0 的完整重写，入口为根目录 `Cargo.toml`（`crates/mtool-core` 领域层、`crates/mtool-app` 编排层、`src-gpui` 界面层）。构建与运行：`cargo build`、`cargo run`（`rust-toolchain.toml` 已固定 nightly）；详见 [docs/RUST_REWRITE.md](docs/RUST_REWRITE.md)。原 Python 版 `MTool-Translator.py`、`plugins/` 与 `CF-Worker代理/` 保留作为参考实现与配套脚本。
+
 ---
 
 ## 功能特性

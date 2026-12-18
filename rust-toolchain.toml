@@ -1,0 +1,4 @@
+# gpui-kit 1.0.0 的 gpui-pre-macros 使用了尚未稳定的标准库特性（如 str::trim_prefix_suffix），
+# 当前 stable 工具链（1.98）无法编译，因此固定使用 nightly。
+[toolchain]
+channel = "nightly"
