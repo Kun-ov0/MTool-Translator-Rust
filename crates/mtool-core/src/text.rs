@@ -4,12 +4,52 @@
 //! `_should_skip_translation`。
 
 use regex::{Regex, RegexBuilder};
+use std::sync::LazyLock;
 
 /// 默认占位符保护正则（兼容 `{name}`、`%s`、`$var`、`<tag>`、`[name]`、
 /// `\V[n]`、`%name%`、`[[key]]`）。
 pub const DEFAULT_PROTECT_PATTERN: &str = r"\{[^}]+\}|%[sdif]|\$[a-zA-Z_][a-zA-Z0-9_]*|<[^>]+>|\[[a-zA-Z_][a-zA-Z0-9_]*\]|\\[VvNnIiCc]\s*\[\d+\]|%[a-zA-Z_][a-zA-Z0-9_]*%|\[\[[^\]]+\]\]";
 
 const NL_MARKER_RE: &str = r"〔(?:NL|PHX)\d+〕";
+
+// 热路径静态正则：避免在逐条筛选 4 万+ 文本时反复编译正则。
+static RE_NL_MARKER: LazyLock<Regex> = LazyLock::new(|| Regex::new(NL_MARKER_RE).unwrap());
+static RE_LEFTOVER_MARKER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[〔\[【]?(?:NL|PHX)\d+[〕\]】]?").unwrap());
+static RE_LEFTOVER_NL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[〔\[【]NL\d+[〕\]】]").unwrap());
+static RE_CSS_RULE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[.#\w\-\[][^{}]*\{[^{}]*:[^{}]*\}").unwrap());
+static RE_ID_SELECTOR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[.#][\w-]+$").unwrap());
+static RE_BRACKET_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"\[[\w-]+(=[\w'"]+)?\]"#).unwrap());
+static RE_SNAKE_OR_CAMEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\w+_\w+|[a-z][A-Z]\w*").unwrap());
+static RE_THREE_LOWER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-z]{3,}").unwrap());
+static RE_CTRL_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[a-z][a-z0-9 /]*$").unwrap());
+static RE_THREE_LETTERS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z]{3,}").unwrap());
+static RE_NUM_LABEL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d{1,3}\s*[:：．.、]\s*\S").unwrap());
+static RE_FILE_EXT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\.(png|jpg|jpeg|gif|bmp|webp|svg|ico|mp3|wav|ogg|flac|aac|mp4|avi|mkv|mov|wmv|flv|json|xml|txt|csv|py|lua|js|ts|html|css|php|java|c|cpp|h|hpp|cs|go|rs|rb|pl|sh|bat|ps1|exe|dll|so|dylib|bin|dat|db|sqlite|zip|rar|7z|tar|gz|bz2|xz|pdf|doc|docx|xls|xlsx|ppt|pptx|odt|ods|odp|epub|mobi|azw3|ttf|otf|woff|woff2|eot)$")
+        .unwrap()
+});
+static RE_BRACE_PH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\{[^}]*\}").unwrap());
+static RE_PERCENT_PH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"%[sdif]").unwrap());
+static RE_DOLLAR_PH: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\$[a-zA-Z_]").unwrap());
+static RE_ALL_PH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{[^}]*\}|%[sdif][a-zA-Z_]*|\$[a-zA-Z_]+").unwrap());
+static RE_WRAPPED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[({<\[%$][^)}>\]]*[)}>\]%]$").unwrap());
+static RE_IDENT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Za-z][A-Za-z0-9_]*$").unwrap());
+static RE_UPPER_ABBR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[A-Z]{1,6}\d{0,4}$").unwrap());
+static RE_KANA_RUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[\u{3040}-\u{30ff}]{2,}").unwrap());
+static RE_PAREN_NUM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[（(]\d+[a-zA-Z]*[)）]").unwrap());
 
 #[derive(Debug, Clone)]
 pub struct Protection {
@@ -50,9 +90,9 @@ pub fn protect_text(text: &str, protect_placeholders: bool, pattern: &str) -> Pr
     let mut working = text.to_string();
 
     // 0. 原文中本身就包含 〔NL0〕 之类的字样时，先用独立的字面标记保护。
-    if let Ok(re) = Regex::new(NL_MARKER_RE) {
+    if RE_NL_MARKER.is_match(&working) {
         let mut lit_count = 0usize;
-        working = re
+        working = RE_NL_MARKER
             .replace_all(&working, |caps: &regex::Captures| {
                 let marker = format!("⟦LIT{}⟧", lit_count);
                 lit_count += 1;
@@ -134,26 +174,21 @@ pub fn restore_text(text: &str, mapping: &[(String, String)]) -> String {
     }
 
     // 验证 1：仍有残留标记时按各种括号形式兜底。
-    if let Ok(re) = Regex::new(r"[〔\[【]?(?:NL|PHX)\d+[〕\]】]?") {
-        if re.is_match(&result) {
-            for (marker, original) in &normal {
-                let mut forms = vec![marker.clone()];
-                forms.extend(alt_forms(marker));
-                for form in forms {
-                    if result.contains(&form) {
-                        result = result.replace(&form, original);
-                    }
-                    result = replace_ci(&result, &form, original);
+    if RE_LEFTOVER_MARKER.is_match(&result) {
+        for (marker, original) in &normal {
+            let mut forms = vec![marker.clone()];
+            forms.extend(alt_forms(marker));
+            for form in forms {
+                if result.contains(&form) {
+                    result = result.replace(&form, original);
                 }
+                result = replace_ci(&result, &form, original);
             }
         }
     }
 
     // 验证 2：换行标记被模型丢弃时补回缺失的换行。
-    let leftover_nl = Regex::new(r"[〔\[【]NL\d+[〕\]】]")
-        .map(|re| re.is_match(&result))
-        .unwrap_or(false);
-    if !leftover_nl {
+    if !RE_LEFTOVER_NL.is_match(&result) {
         let expected_nl = normal.iter().filter(|(_, orig)| orig == "\n").count();
         let actual_nl = result.matches('\n').count();
         if expected_nl > 0 && actual_nl < expected_nl {
@@ -215,17 +250,17 @@ pub fn is_code_or_noise(text: &str) -> bool {
     if web_kws.iter().any(|kw| t.contains(kw) || low.contains(kw)) {
         return true;
     }
-    if Regex::new(r"[.#\w\-\[][^{}]*\{[^{}]*:[^{}]*\}").map(|r| r.is_match(t)).unwrap_or(false) {
+    if RE_CSS_RULE.is_match(t) {
         return true;
     }
     if !has_cjk_any {
-        if Regex::new(r"^[.#][\w-]+$").map(|r| r.is_match(t)).unwrap_or(false) {
+        if RE_ID_SELECTOR.is_match(t) {
             return true;
         }
-        if Regex::new(r#"\[[\w-]+(=[\w'"]+)?\]"#).map(|r| r.is_match(t)).unwrap_or(false) {
+        if RE_BRACKET_TAG.is_match(t) {
             return true;
         }
-        if Regex::new(r"\w+_\w+|[a-z][A-Z]\w*").map(|r| r.is_match(t)).unwrap_or(false) {
+        if RE_SNAKE_OR_CAMEL.is_match(t) {
             return true;
         }
         let sym = t.chars().filter(|c| "{}();=<>+*/|&[]:#,".contains(*c)).count();
@@ -270,7 +305,7 @@ pub fn should_skip_translation(text: &str, unity_mode: bool) -> bool {
             return true;
         }
         if !has_cjk_kana && !t.contains(' ') {
-            let has_three_lower = Regex::new(r"[a-z]{3,}").map(|r| r.is_match(t)).unwrap_or(false);
+            let has_three_lower = RE_THREE_LOWER.is_match(t);
             if !has_three_lower {
                 return true;
             }
@@ -293,7 +328,7 @@ pub fn should_skip_translation(text: &str, unity_mode: bool) -> bool {
             if prefixes.iter().any(|p| t_lower.starts_with(p)) {
                 return true;
             }
-            if Regex::new(r"^[a-z][a-z0-9 /]*$").map(|r| r.is_match(&t_lower)).unwrap_or(false)
+            if RE_CTRL_LABEL.is_match(&t_lower)
                 && char_len <= 25
                 && t_lower.split_whitespace().any(|w| {
                     matches!(
@@ -310,7 +345,7 @@ pub fn should_skip_translation(text: &str, unity_mode: bool) -> bool {
             }
             if t.chars().all(|c| c.is_ascii())
                 && char_len <= 8
-                && !Regex::new(r"[A-Za-z]{3,}").map(|r| r.is_match(t)).unwrap_or(false)
+                && !RE_THREE_LETTERS.is_match(t)
                 && t.chars().any(|c| !c.is_ascii_alphanumeric() && c != ' ')
             {
                 return true;
@@ -340,14 +375,11 @@ pub fn should_skip_translation(text: &str, unity_mode: bool) -> bool {
         return true;
     }
     // 1b. 编号 + 冒号标签
-    if Regex::new(r"^\d{1,3}\s*[:：．.、]\s*\S").map(|r| r.is_match(t)).unwrap_or(false) && char_len <= 30 {
+    if RE_NUM_LABEL.is_match(t) && char_len <= 30 {
         return true;
     }
     // 1c. 常见文件扩展名
-    if Regex::new(r"\.(png|jpg|jpeg|gif|bmp|webp|svg|ico|mp3|wav|ogg|flac|aac|mp4|avi|mkv|mov|wmv|flv|json|xml|txt|csv|py|lua|js|ts|html|css|php|java|c|cpp|h|hpp|cs|go|rs|rb|pl|sh|bat|ps1|exe|dll|so|dylib|bin|dat|db|sqlite|zip|rar|7z|tar|gz|bz2|xz|pdf|doc|docx|xls|xlsx|ppt|pptx|odt|ods|odp|epub|mobi|azw3|ttf|otf|woff|woff2|eot)$")
-        .map(|r| r.is_match(&t_lower))
-        .unwrap_or(false)
-    {
+    if RE_FILE_EXT.is_match(&t_lower) {
         return true;
     }
     // 2. URL
@@ -372,13 +404,9 @@ pub fn should_skip_translation(text: &str, unity_mode: bool) -> bool {
     if t.contains("PHX") {
         return true;
     }
-    let has_ph = Regex::new(r"\{[^}]*\}").map(|r| r.is_match(t)).unwrap_or(false)
-        || Regex::new(r"%[sdif]").map(|r| r.is_match(t)).unwrap_or(false)
-        || Regex::new(r"\$[a-zA-Z_]").map(|r| r.is_match(t)).unwrap_or(false);
+    let has_ph = RE_BRACE_PH.is_match(t) || RE_PERCENT_PH.is_match(t) || RE_DOLLAR_PH.is_match(t);
     if has_ph {
-        let left = Regex::new(r"\{[^}]*\}|%[sdif][a-zA-Z_]*|\$[a-zA-Z_]+")
-            .map(|r| r.replace_all(t, "").trim().to_string())
-            .unwrap_or_default();
+        let left = RE_ALL_PH.replace_all(t, "").trim().to_string();
         if left.is_empty()
             || !left
                 .chars()
@@ -387,12 +415,12 @@ pub fn should_skip_translation(text: &str, unity_mode: bool) -> bool {
             return true;
         }
     }
-    if Regex::new(r"^[\(\{\<\[%\$][^\)\}\>\]]*[\)\}\>\]%]$").map(|r| r.is_match(t)).unwrap_or(false) {
+    if RE_WRAPPED.is_match(t) {
         return true;
     }
     // 7. 代码标识符 / 变量名
     if !has_any_cjk
-        && Regex::new(r"^[A-Za-z][A-Za-z0-9_]*$").map(|r| r.is_match(t)).unwrap_or(false)
+        && RE_IDENT.is_match(t)
         && (t.contains('_')
             || t.chars().skip(1).any(|c| c.is_ascii_uppercase()))
     {
@@ -400,7 +428,7 @@ pub fn should_skip_translation(text: &str, unity_mode: bool) -> bool {
     }
     // 8. 全大写缩写 + 数字
     if !t.chars().any(|c| c.is_ascii_lowercase() || has_cjk_or_kana(c) || has_hangul(c))
-        && Regex::new(r"^[A-Z]{1,6}\d{0,4}$").map(|r| r.is_match(t)).unwrap_or(false)
+        && RE_UPPER_ABBR.is_match(t)
     {
         return true;
     }
@@ -424,8 +452,8 @@ pub fn should_skip_translation(text: &str, unity_mode: bool) -> bool {
     }
     // 12. 状态增减 / 数值标签
     if char_len <= 15
-        && !Regex::new(r"[\u{3040}-\u{30ff}]{2,}").map(|r| r.is_match(t)).unwrap_or(false)
-        && (t.contains('+') || Regex::new(r"[（(]\d+[a-zA-Z]*[)）]").map(|r| r.is_match(t)).unwrap_or(false))
+        && !RE_KANA_RUN.is_match(t)
+        && (t.contains('+') || RE_PAREN_NUM.is_match(t))
     {
         return true;
     }

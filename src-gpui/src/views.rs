@@ -413,8 +413,14 @@ impl Render for TranslatorApp {
             Page::Settings => self.render_settings(window, c, cx).into_any_element(),
         };
 
+        let cancelled_summary = self
+            .summary
+            .as_ref()
+            .is_some_and(|s| s.output_path.is_empty());
         let (state_label, state_color, state_bg) = if self.job_running {
             ("运行中", c.accent, c.accent_soft)
+        } else if cancelled_summary {
+            ("已停止", c.warn, c.warn.opacity(0.14))
         } else if self.summary.is_some() {
             ("已完成", c.success, c.success.opacity(0.12))
         } else {
@@ -691,6 +697,8 @@ impl Render for TranslatorApp {
                                             .child(state_label),
                                         if self.job_running {
                                             c.accent
+                                        } else if cancelled_summary {
+                                            c.warn
                                         } else if self.summary.is_some() {
                                             c.success
                                         } else {
@@ -1485,6 +1493,45 @@ impl TranslatorApp {
                                     ),
                             ),
                     )
+                    .children(self.engine_msg.clone().map(|msg| {
+                        let (color, mark) = if msg.starts_with("连接成功") || msg.starts_with("缓存预热成功") {
+                            (c.success, "✓")
+                        } else if msg.starts_with("连接失败") || msg.starts_with("缓存预热失败") {
+                            (c.error, "✕")
+                        } else if msg.starts_with("缓存预热已跳过") {
+                            (c.accent, "i")
+                        } else if msg.starts_with("正在") {
+                            (c.accent, "…")
+                        } else {
+                            (c.warn, "!")
+                        };
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .rounded(px(12.))
+                            .bg(color.opacity(0.10))
+                            .border_1()
+                            .border_color(color.opacity(0.26))
+                            .px_3()
+                            .py_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(px(22.))
+                                    .h(px(22.))
+                                    .rounded(px(11.))
+                                    .bg(color.opacity(0.16))
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color)
+                                    .child(mark),
+                            )
+                            .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c.text).child(msg))
+                    }))
                     .child(
                         div()
                             .flex()

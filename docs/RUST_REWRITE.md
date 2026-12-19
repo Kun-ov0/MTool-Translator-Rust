@@ -168,3 +168,16 @@ pwsh -File packaging\make_release.ps1 -SkipBuild
 1. 万能本地化未移植 UnityPy / AssetRipper / pylivemaker 外部后端及 SExtractor 第三方引擎脚本（Rust 版内置 6 个引擎 + XP3 未加密档），复杂 Unity 资源包仍需外部工具预处理。
 2. Windows 可执行文件图标/版本资源（manifest / rc.exe）尚未嵌入；以随包 manifest 与安装脚本替代。
 3. 暂停/断点续译的界面自动化集成测试可继续补充；安装包（MSI/Inno Setup）可作为后续增强，目前提供 zip 绿色包 + `install.ps1`。
+
+## 10. 实测修复记录（v2.1.0 GUI 回归）
+
+使用真实桌面窗口（PowerShell + Win32 键鼠事件 + 截图）对发布版进行实测，测试文本为 `Daily Lives of My Countryside v0.3.51 (PC) (Vanilla).json`（44453 条，待译 33815，跳过 10638，126.25 万字符）：
+
+- **停止任务立即响应**：`runner.rs` 中将单条/批量翻译请求与重试退避接入 `tokio::select!` 取消信号；`JobControl::cancelled()` 增加 50ms 超时兜底，修复取消信号在检查标志与注册等待之间的丢失唤醒竞态。实测点击「停止」后界面约 1 秒内结束并保存断点进度。
+- **停止后状态/进度显示**：取消时不再把进度强行补满为 100%，顶栏显示橙色「已停止」，任务摘要显示「输出：（已停止，未写出）」，仅保留已完成条数与进度文件。
+- **引擎配置页结果反馈**：新增 `engine_msg`，点击「测试连接」「缓存预热」后在引擎主视觉卡内直接展示进行中/成功/失败/已跳过提示，不再只写工作台日志；对不支持 Prompt Cache 的引擎显示中性的「缓存预热已跳过」。
+- **4 万条文本加载加速**：`mtool-core/src/text.rs` 与 `document.rs` 将逐条筛选热路径中的正则改为 `LazyLock` 静态缓存（并修正一条此前静默编译失败的包裹符号正则）。修复前完整文件启动到开始翻译约需 31 秒，修复后数秒内即进入翻译并产生进度。
+- **状态文案顺序**：调整 runner 阶段事件顺序，修复翻译过程中进度区一直显示「缓存预热：缓存预热中...」的问题，现在显示「翻译：待翻译 N 条」。
+- **暂停/继续 / 样本端到端验证**：暂停后完成数保持不变，继续后恢复增长；6 条英文样本通过 MyMemory 引擎 2.1 秒完成 6/6，成功写出 `sample_subset.translated.json`。
+- **新增回归测试**：`cancel_interrupts_inflight_request_and_skips_output` 用挂起的 mock 引擎验证请求进行中取消可在 1.5 秒内收到 `Finished`、`output_path` 为空且不写出输出文件。
+- **环境说明**：Google 免费接口在本机网络返回 HTTP 429；MyMemory 免费额度在连续实测后返回当日配额用尽（HTTP 429），属于外部服务限制。测试过程中生成的断点进度文件已清理，原始测试 JSON 未被修改。

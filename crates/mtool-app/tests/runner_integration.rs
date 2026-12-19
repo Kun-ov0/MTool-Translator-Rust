@@ -68,6 +68,24 @@ impl Translator for MockTranslator {
 
 type CallMap = Arc<Mutex<HashMap<String, usize>>>;
 
+struct HangingTranslator {
+    started: Arc<tokio::sync::Notify>,
+}
+
+impl Translator for HangingTranslator {
+    fn name(&self) -> &'static str {
+        "hanging"
+    }
+
+    fn translate<'a>(&'a self, _req: SingleRequest<'a>) -> BoxFuture<'a, EngineResult<String>> {
+        let started = self.started.clone();
+        Box::pin(async move {
+            started.notify_one();
+            futures::future::pending::<EngineResult<String>>().await
+        })
+    }
+}
+
 fn factory(
     calls: CallMap,
     batch: bool,
@@ -288,5 +306,55 @@ fn cancelled_before_start_finishes_without_output() {
         }
     });
     assert_eq!(summary.output_path, "");
+    assert!(!dir.0.join("out.json").exists());
+}
+
+#[test]
+fn cancel_interrupts_inflight_request_and_skips_output() {
+    let dir = TempDir::new("inflight-cancel");
+    let input = write_input(&dir, &["Some pending text here."]);
+    let mut opts = base_options(&dir, input);
+    opts.config.max_retry = 3;
+    opts.config.max_workers = 1;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_for_factory = started.clone();
+    let factory: TranslatorFactory = Arc::new(move |_cfg: &EngineConfig| {
+        Arc::new(HangingTranslator {
+            started: started_for_factory.clone(),
+        }) as Arc<dyn Translator>
+    });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (control, mut rx) = spawn_job_with(&rt.handle().clone(), opts, Some(factory));
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(remain, rx.recv()).await {
+                Ok(Some(JobEvent::Started { .. })) => break,
+                Ok(Some(JobEvent::Failed(e))) => panic!("任务失败: {e}"),
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("渠道提前关闭"),
+                Err(_) => panic!("等待任务启动超时"),
+            }
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(3), started.notified())
+            .await
+            .expect("mock 翻译请求未开始");
+        let t0 = std::time::Instant::now();
+        control.cancel();
+        let summary = loop {
+            match tokio::time::timeout(std::time::Duration::from_millis(1500), rx.recv()).await {
+                Ok(Some(JobEvent::Finished(s))) => break s,
+                Ok(Some(JobEvent::Failed(e))) => panic!("任务失败: {e}"),
+                Ok(Some(_)) => continue,
+                Ok(None) => panic!("渠道提前关闭，未收到 Finished"),
+                Err(_) => panic!("取消后运行器未在 1.5 秒内结束"),
+            }
+        };
+        assert!(t0.elapsed() < std::time::Duration::from_millis(1500));
+        assert_eq!(summary.output_path, "");
+        assert_eq!(summary.success, 0);
+        assert_eq!(summary.failed, 0);
+    });
     assert!(!dir.0.join("out.json").exists());
 }

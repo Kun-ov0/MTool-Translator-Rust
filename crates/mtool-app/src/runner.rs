@@ -107,6 +107,19 @@ impl JobControl {
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
+    /// 等待任务被取消（可安全地放入 tokio::select!，取消后立即返回）。
+    /// 使用 Notify + 50ms 超时轮询兜底，避免 cancel 恰好发生在检查标志与注册等待之间的丢失唤醒竞态。
+    pub async fn cancelled(&self) {
+        loop {
+            if self.is_cancelled() {
+                return;
+            }
+            tokio::select! {
+                _ = self.notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
+    }
 }
 
 pub struct JobOptions {
@@ -283,16 +296,21 @@ async fn translate_once(
         if !wait_if_paused(control).await {
             return Err(EngineError::new(ErrorKind::Cancelled, "已取消"));
         }
-        match translator
-            .translate(SingleRequest {
+        let result = {
+            let fut = translator.translate(SingleRequest {
                 text,
                 source,
                 target,
                 context,
                 glossary,
-            })
-            .await
-        {
+            });
+            tokio::pin!(fut);
+            tokio::select! {
+                r = &mut fut => r,
+                _ = control.cancelled() => return Err(EngineError::new(ErrorKind::Cancelled, "已取消")),
+            }
+        };
+        match result {
             Ok(r) if !r.trim().is_empty() => return Ok(r),
             Ok(_) => last_err = Some(EngineError::api("模型返回空结果")),
             Err(e) => {
@@ -307,7 +325,10 @@ async fn translate_once(
         }
         let kind = last_err.as_ref().map(|e| e.kind).unwrap_or(ErrorKind::Other);
         let wait = backoff_secs(attempt, kind, is_local).min(30.0);
-        tokio::time::sleep(Duration::from_secs_f64(wait)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+            _ = control.cancelled() => return Err(EngineError::new(ErrorKind::Cancelled, "已取消")),
+        }
     }
     Err(last_err.unwrap_or_else(|| EngineError::api("未知错误")))
 }
@@ -398,14 +419,22 @@ async fn run_batch(
         if !wait_if_paused(&shared.control).await {
             return;
         }
-        let result = translator
-            .translate_batch(BatchRequest {
+        let result = {
+            let fut = translator.translate_batch(BatchRequest {
                 texts: &protected,
                 source: &source,
                 target: &target,
                 glossary: glossary_ctx.as_deref(),
-            })
-            .await;
+            });
+            tokio::pin!(fut);
+            tokio::select! {
+                r = &mut fut => r,
+                _ = shared.control.cancelled() => {
+                    shared.log(LogLevel::Warn, "任务已停止，当前批次请求已终止。".to_string());
+                    return;
+                }
+            }
+        };
         match result {
             Ok(BatchOutput::Items(items)) if items.len() == batch.len() => {
                 parsed = Some(items);
@@ -433,7 +462,11 @@ async fn run_batch(
                 last_err = Some(e);
                 if attempt < cfg.max_retry.min(3) {
                     let kind = last_err.as_ref().map(|e| e.kind).unwrap_or(ErrorKind::Other);
-                    tokio::time::sleep(Duration::from_secs_f64(backoff_secs(attempt, kind, is_local).min(20.0))).await;
+                    let wait = backoff_secs(attempt, kind, is_local).min(20.0);
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                        _ = shared.control.cancelled() => return,
+                    }
                 }
             }
         }
@@ -1020,8 +1053,6 @@ pub fn spawn_job_with(
         }
         shared.emit_progress();
 
-        let _ = shared.tx.send(JobEvent::Phase { name: "translate", detail: format!("待翻译 {} 条", to_translate.len()) });
-
         // ---------- 翻译阶段（单引擎或双引擎 A/B 奇偶分片） ----------
         // 同一任务内 A/B 引擎共享 Prompt Cache 身份（prompt_cache_key / X-Session-ID）
         let task_key = {
@@ -1056,6 +1087,7 @@ pub fn spawn_job_with(
                 warmup_one(&translator_a, options.config.engine.kind, "引擎A", &source, &target, &shared).await;
             }
         }
+        let _ = shared.tx.send(JobEvent::Phase { name: "translate", detail: format!("待翻译 {} 条", to_translate.len()) });
 
         if dual {
             let translator_b = translator_b.expect("dual implies translator_b");

@@ -5,6 +5,11 @@ use crate::text::{is_code_or_noise, should_skip_translation};
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::path::Path;
+use std::sync::LazyLock;
+
+static RE_ISSUE_PLACEHOLDER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\{[^}]+\}|%[sdif]|\$[a-zA-Z_][a-zA-Z0-9_]*|<[^>]+>").unwrap());
+static RE_ISSUE_WORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-zA-Z]{4,}").unwrap());
 
 /// MTool 的 ManualTransFile.json：扁平的 `{原文: 译文}` 映射，可能带有 `_mtool_meta`。
 #[derive(Debug, Clone, Default)]
@@ -129,8 +134,6 @@ impl MtoolDocument {
             "i'm sorry", "i cannot", "i can't", "无法翻译", "翻译失败", "sorry, i", "as an ai",
             "i don't understand", "[error]",
         ];
-        let placeholder_re = Regex::new(r"\{[^}]+\}|%[sdif]|\$[a-zA-Z_][a-zA-Z0-9_]*|<[^>]+>").unwrap();
-        let word_re = Regex::new(r"[a-zA-Z]{4,}").unwrap();
         let normal_keeps = [
             "hello", "world", "game", "player", "level", "quest", "item", "skill", "magic",
             "attack", "defense", "health", "mana", "gold", "experience", "boss", "enemy", "npc",
@@ -170,14 +173,14 @@ impl MtoolDocument {
                     break;
                 }
             }
-            for m in placeholder_re.find_iter(source) {
+            for m in RE_ISSUE_PLACEHOLDER.find_iter(source) {
                 if !target.contains(m.as_str()) {
                     reasons.push(format!("占位符丢失（{}）", m.as_str()));
                     break;
                 }
             }
             if tgt_prefix == "zh" && s_len > 20 {
-                let suspicious = word_re
+                let suspicious = RE_ISSUE_WORD
                     .find_iter(target)
                     .filter(|m| !normal_keeps.contains(&m.as_str().to_lowercase().as_str()))
                     .count();

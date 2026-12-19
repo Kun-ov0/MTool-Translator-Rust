@@ -119,6 +119,8 @@ pub struct TranslatorApp {
     pub timeout_input: Entity<InputState>,
     pub proxies_input: Entity<InputState>,
     pub test_rx: Option<tokio::sync::mpsc::UnboundedReceiver<Result<String, String>>>,
+    /// 引擎配置页内的「测试连接 / 缓存预热」结果反馈（不只写工作台日志）。
+    pub engine_msg: Option<String>,
 
     // ---- 术语表 ----
     pub glossary_input: Entity<TextareaState>,
@@ -495,6 +497,7 @@ impl TranslatorApp {
             email_input,
             proxies_input,
             test_rx: None,
+            engine_msg: None,
             glossary_input,
             output_suffix_input,
             settings_msg: None,
@@ -562,6 +565,7 @@ impl TranslatorApp {
         self.b_model_input.update(cx, |s, cx| s.set_value(cfg.model.clone(), window, cx));
         self.b_base_url_input.update(cx, |s, cx| s.set_value(cfg.base_url.clone(), window, cx));
         self.b_workers_input.update(cx, |s, cx| s.set_value(kind.recommended_workers().to_string(), window, cx));
+        self.engine_msg = None;
         self.status_text = format!("引擎 B 已切换为 {}", kind.display_name());
         cx.notify();
     }
@@ -580,6 +584,7 @@ impl TranslatorApp {
         self.timeout_input.update(cx, |s, cx| s.set_value(cfg.timeout_secs.to_string(), window, cx));
         self.proxies_input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.workers_input.update(cx, |s, cx| s.set_value(EngineKind::Plugin.recommended_workers().to_string(), window, cx));
+        self.engine_msg = None;
         self.status_text = format!("已切换到自定义插件引擎：{plugin_id}");
         cx.notify();
     }
@@ -596,6 +601,7 @@ impl TranslatorApp {
         self.timeout_input.update(cx, |s, cx| s.set_value(cfg.timeout_secs.to_string(), window, cx));
         self.proxies_input.update(cx, |s, cx| s.set_value(String::new(), window, cx));
         self.workers_input.update(cx, |s, cx| s.set_value(kind.recommended_workers().to_string(), window, cx));
+        self.engine_msg = None;
         self.status_text = format!("已切换到 {}（推荐并发 {}）", kind.display_name(), kind.recommended_workers());
         cx.notify();
     }
@@ -881,8 +887,11 @@ impl TranslatorApp {
             JobEvent::Finished(summary) => {
                 self.job_running = false;
                 self.job = None;
-                self.progress.done = self.progress.total;
-                self.status_text = if summary.output_path.is_empty() {
+                let cancelled = summary.output_path.is_empty();
+                if !cancelled && summary.failed == 0 {
+                    self.progress.done = self.progress.total;
+                }
+                self.status_text = if cancelled {
                     format!("已停止：成功 {}，失败 {}，跳过 {}，用时 {:.1}s", summary.success, summary.failed, summary.skipped, summary.elapsed_ms as f64 / 1000.0)
                 } else {
                     format!(
@@ -1025,7 +1034,8 @@ impl TranslatorApp {
     pub fn warmup_prompt_cache(&mut self, cx: &mut Context<Self>) {
         let cfg = self.collect_config(cx);
         if let Some(err) = cfg.engine.validate() {
-            self.push_log(LogLevel::Error, err);
+            self.push_log(LogLevel::Error, err.clone());
+            self.engine_msg = Some(format!("缓存预热失败：{err}"));
             cx.notify();
             return;
         }
@@ -1034,6 +1044,7 @@ impl TranslatorApp {
         let target = cfg.target_lang.clone();
         let kind = engine_cfg.kind;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<String, String>>();
+        self.engine_msg = Some(format!("正在缓存预热（{}）...", kind.display_name()));
         self.push_log(LogLevel::Info, format!("开始缓存预热（{}）...", kind.display_name()));
         self.rt.spawn(async move {
             let translator = create_translator(&engine_cfg);
@@ -1048,6 +1059,8 @@ impl TranslatorApp {
                     Ok("当前引擎无需 Prompt Cache 预热（仅 DeepSeek / TokenHub 支持）".to_string())
                 } else if ok {
                     Ok(msg)
+                } else if msg.contains("不支持") || msg.contains("无需") || msg.contains("跳过") {
+                    Ok(format!("已跳过：{msg}"))
                 } else {
                     Err(msg)
                 }
@@ -1058,8 +1071,21 @@ impl TranslatorApp {
             if let Some(result) = rx.recv().await {
                 let _ = this.update(cx, |app, cx| {
                     match result {
-                        Ok(msg) => app.push_log(LogLevel::Success, format!("缓存预热：{msg}")),
-                        Err(msg) => app.push_log(LogLevel::Warn, format!("缓存预热：{msg}")),
+                        Ok(msg) if msg.starts_with("已跳过：") => {
+                            let full = format!("缓存预热已跳过：{}", msg.trim_start_matches("已跳过："));
+                            app.engine_msg = Some(full);
+                            app.push_log(LogLevel::Info, format!("缓存预热：{msg}"));
+                        }
+                        Ok(msg) => {
+                            let full = format!("缓存预热成功：{msg}");
+                            app.engine_msg = Some(full);
+                            app.push_log(LogLevel::Success, format!("缓存预热：{msg}"));
+                        }
+                        Err(msg) => {
+                            let full = format!("缓存预热失败：{msg}");
+                            app.engine_msg = Some(full);
+                            app.push_log(LogLevel::Warn, format!("缓存预热：{msg}"));
+                        }
                     }
                     cx.notify();
                 });
@@ -1633,7 +1659,8 @@ impl TranslatorApp {
     pub fn test_connection(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let mut cfg = self.collect_config(cx);
         if let Some(err) = cfg.engine.validate() {
-            self.push_log(LogLevel::Error, err);
+            self.push_log(LogLevel::Error, err.clone());
+            self.engine_msg = Some(format!("连接失败：{err}"));
             cx.notify();
             return;
         }
@@ -1642,6 +1669,7 @@ impl TranslatorApp {
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.test_rx = Some(rx);
+        self.engine_msg = Some(format!("正在测试 {} 连接...", cfg.engine.kind.display_name()));
         self.push_log(LogLevel::Info, format!("正在测试 {} 连接...", cfg.engine.kind.display_name()));
         let target = cfg.target_lang.clone();
         self.rt.spawn(async move {
@@ -1668,10 +1696,14 @@ impl TranslatorApp {
                 let _ = this.update(cx, |app, cx| {
                     match result {
                         Ok(text) => {
-                            app.push_log(LogLevel::Success, format!("连接成功，测试译文：{text}"));
+                            let msg = format!("连接成功，测试译文：{text}");
+                            app.engine_msg = Some(msg.clone());
+                            app.push_log(LogLevel::Success, msg);
                         }
                         Err(err) => {
-                            app.push_log(LogLevel::Error, format!("连接失败：{err}"));
+                            let msg = format!("连接失败：{err}");
+                            app.engine_msg = Some(msg.clone());
+                            app.push_log(LogLevel::Error, msg);
                         }
                     }
                     cx.notify();
