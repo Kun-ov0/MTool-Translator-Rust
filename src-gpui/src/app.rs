@@ -14,11 +14,15 @@ use mtool_core::plugin::{discover_plugins, plugin_dir, PluginInfo};
 use mtool_core::pricing::{estimate_token_cost, model_price};
 use mtool_core::semantic::{scan_semantic_issues, SemanticIssue, SemanticScorer};
 use mtool_core::update::{check_latest_release, open_url, APP_VERSION, DEFAULT_UPDATE_REPO};
+use gpui_kit::assets::IconName;
 use std::path::PathBuf;
 use std::time::Duration;
 
+actions!(mtool, [StartTranslation]);
+
+/// 主窗口内的面板（pane）：所有操作都在同一个窗口里通过 pane / 状态切换完成，不做页面跳转。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Page {
+pub enum Pane {
     Workbench,
     Toolbox,
     Engine,
@@ -27,10 +31,68 @@ pub enum Page {
     Settings,
 }
 
+impl Pane {
+    pub const ALL: [Pane; 6] = [
+        Pane::Workbench,
+        Pane::Toolbox,
+        Pane::Engine,
+        Pane::Glossary,
+        Pane::Quality,
+        Pane::Settings,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Pane::Workbench => "工作台",
+            Pane::Toolbox => "工具箱",
+            Pane::Engine => "引擎配置",
+            Pane::Glossary => "术语表",
+            Pane::Quality => "质量检测",
+            Pane::Settings => "设置",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Pane::Workbench => "导入 MTool JSON，配置翻译流水线并实时监控进度",
+            Pane::Toolbox => "原生 Rust 插件：文本提取、内嵌汉化、XUnity 注入与万能本地化",
+            Pane::Engine => "管理翻译引擎、凭据与连接参数",
+            Pane::Glossary => "维护术语对照，翻译时自动注入相关条目",
+            Pane::Quality => "扫描译文质量问题，并进行语义校准",
+            Pane::Settings => "外观、语义校准、通知、插件与更新",
+        }
+    }
+
+    /// 导航图标：统一使用 Lucide 图标。
+    pub fn icon(self) -> IconName {
+        match self {
+            Pane::Workbench => IconName::LayoutDashboard,
+            Pane::Toolbox => IconName::Wrench,
+            Pane::Engine => IconName::Cpu,
+            Pane::Glossary => IconName::BookOpen,
+            Pane::Quality => IconName::ShieldCheck,
+            Pane::Settings => IconName::Settings,
+        }
+    }
+}
+
 pub struct TranslatorApp {
-    pub page: Page,
+    /// 当前 pane（同窗口状态切换，非页面路由）。
+    pub pane: Pane,
     pub config: AppConfig,
     pub rt: tokio::runtime::Handle,
+
+    // ---- 焦点与滚动所有者 ----
+    /// 根焦点所有者：根元素 `track_focus` 于此，并声明 `Mtool` 键盘上下文；启动后聚焦于此。
+    pub focus_handle: FocusHandle,
+    /// 滚动所有者：主面板内容区（`pane-body`）。
+    pub pane_scroll: ScrollHandle,
+    /// 滚动所有者：质量检测「规则问题列表」。
+    pub quality_scroll: ScrollHandle,
+    /// 滚动所有者：质量检测「语义疑似列表」。
+    pub semantic_scroll: ScrollHandle,
+    /// 滚动所有者：工具箱「输出日志」。
+    pub tool_log_scroll: ScrollHandle,
 
     // ---- 工作台 ----
     pub input_path: Entity<InputState>,
@@ -133,6 +195,8 @@ pub struct TranslatorApp {
     // ---- 任务状态 ----
     pub job: Option<JobControl>,
     pub job_running: bool,
+    /// 最近一次任务是否以失败告终（用于顶栏与进度卡片的明确状态表达）。
+    pub last_job_failed: bool,
     pub progress: ProgressSnapshot,
     pub summary: Option<FinishSummary>,
     pub logs: Vec<(LogLevel, String)>,
@@ -423,8 +487,14 @@ impl TranslatorApp {
                 .placeholder("译文 JSON（内嵌/写回时使用，可选自动发现 ManualTransFile.json）")
         });
 
+        let focus_handle = cx.focus_handle();
         let mut app = Self {
-            page: Page::Workbench,
+            pane: Pane::Workbench,
+            focus_handle,
+            pane_scroll: ScrollHandle::new(),
+            quality_scroll: ScrollHandle::new(),
+            semantic_scroll: ScrollHandle::new(),
+            tool_log_scroll: ScrollHandle::new(),
             protect_cb: config.protect_placeholders,
             cache_cb: config.enable_cache,
             resume_cb: config.resume,
@@ -503,6 +573,7 @@ impl TranslatorApp {
             settings_msg: None,
             job: None,
             job_running: false,
+            last_job_failed: false,
             progress: ProgressSnapshot::default(),
             summary: None,
             logs: Vec::new(),
@@ -552,6 +623,11 @@ impl TranslatorApp {
             cx.notify();
         });
         app._subs.push(sub);
+
+        // 初始焦点交给根元素，保证快捷键（Ctrl+Enter 开始翻译等）立即可用
+        cx.defer_in(window, |this, window, cx| {
+            window.focus(&this.focus_handle, cx);
+        });
 
         app
     }
@@ -829,6 +905,7 @@ impl TranslatorApp {
         let (control, mut rx) = spawn_job(&self.rt, options);
         self.job = Some(control);
         self.job_running = true;
+        self.last_job_failed = false;
         self.summary = None;
         self.progress = ProgressSnapshot::default();
         self.status_text = "翻译中...".into();
@@ -886,6 +963,7 @@ impl TranslatorApp {
             }
             JobEvent::Finished(summary) => {
                 self.job_running = false;
+                self.last_job_failed = false;
                 self.job = None;
                 let cancelled = summary.output_path.is_empty();
                 if !cancelled && summary.failed == 0 {
@@ -906,6 +984,7 @@ impl TranslatorApp {
             }
             JobEvent::Failed(msg) => {
                 self.job_running = false;
+                self.last_job_failed = true;
                 self.job = None;
                 self.status_text = msg.clone();
                 self.push_log(LogLevel::Error, msg);
@@ -1358,7 +1437,7 @@ impl TranslatorApp {
         let title = title.to_string();
         self.tool_running = true;
         self.tool_msg = Some(format!("正在{title}..."));
-        self.tool_logs = vec![format!("▶ {title}")];
+        self.tool_logs = vec![format!("[开始] {title}")];
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.rt.spawn(async move {
             let result = tokio::task::spawn_blocking(work)
@@ -1381,7 +1460,7 @@ impl TranslatorApp {
                     }
                     Err(e) => {
                         app.tool_msg = Some(format!("{title_for_ui}失败：{e}"));
-                        app.tool_logs.push(format!("✖ {e}"));
+                        app.tool_logs.push(format!("[错误] {e}"));
                         app.push_log(LogLevel::Warn, format!("工具箱 · {title_for_ui}失败：{e}"));
                     }
                 }
@@ -1637,6 +1716,53 @@ impl TranslatorApp {
         cx.notify();
     }
 
+    /// 写入系统剪贴板，并在状态行给出反馈。
+    pub fn copy_to_clipboard(&mut self, text: String, label: &str, cx: &mut Context<Self>) {
+        if text.trim().is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status_text = format!("已复制{label}到剪贴板");
+        cx.notify();
+    }
+
+    /// 复制上次任务摘要（对应「复制译文」类关键操作，按钮常驻可见）。
+    pub fn copy_summary(&mut self, cx: &mut Context<Self>) {
+        let Some(s) = self.summary.clone() else {
+            return;
+        };
+        let output = if s.output_path.is_empty() {
+            "（已停止，未写出）".to_string()
+        } else {
+            s.output_path.clone()
+        };
+        let text = format!(
+            "成功 {} · 失败 {} · 跳过 {} · 缓存 {} · 免翻 {} · 精修 {}\n语义疑似 {} · Prompt Cache {:.1}% · 预估 ¥{:.4}\n输出：{}",
+            s.success,
+            s.failed,
+            s.skipped,
+            s.cache_hits,
+            s.embed_skipped,
+            s.refined,
+            s.semantic_issues,
+            s.prompt_cache.hit_rate() * 100.0,
+            s.cost_estimate,
+            output
+        );
+        self.copy_to_clipboard(text, "任务摘要", cx);
+    }
+
+    /// 复制全部运行日志。
+    pub fn copy_logs(&mut self, cx: &mut Context<Self>) {
+        let text = self
+            .logs
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.copy_to_clipboard(text, "运行日志", cx);
+    }
+
     pub fn push_log(&mut self, level: LogLevel, msg: String) {
         let ts = chrono::Local::now().format("%H:%M:%S");
         self.logs.push((level, format!("[{ts}] {msg}")));
@@ -1712,29 +1838,6 @@ impl TranslatorApp {
         })
         .detach();
         cx.notify();
-    }
-}
-
-// 供 views 使用的辅助函数
-pub fn page_title(page: Page) -> &'static str {
-    match page {
-        Page::Workbench => "工作台",
-        Page::Toolbox => "工具箱",
-        Page::Engine => "引擎配置",
-        Page::Glossary => "术语表",
-        Page::Quality => "质量检测",
-        Page::Settings => "设置",
-    }
-}
-
-pub fn page_icon_text(page: Page) -> &'static str {
-    match page {
-        Page::Workbench => "◧",
-        Page::Toolbox => "⚒",
-        Page::Engine => "◇",
-        Page::Glossary => "≡",
-        Page::Quality => "✓",
-        Page::Settings => "⚙",
     }
 }
 
