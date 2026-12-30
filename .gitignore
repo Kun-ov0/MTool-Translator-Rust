@@ -47,3 +47,6 @@ target/
 
 # Windows 下载标记文件
 *:Zone.Identifier
+
+# 本地测试数据（大型游戏文本 JSON）
+/Daily Lives of My Countryside v0.3.5.3 (PC) (Full).json
