@@ -44,3 +44,6 @@ target/
 
 /Release/
 
+
+# Windows 下载标记文件
+*:Zone.Identifier
