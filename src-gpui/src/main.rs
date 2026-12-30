@@ -2,9 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod fonts;
+mod theme;
 mod views;
 
-use app::TranslatorApp;
+use app::{StartTranslation, TranslatorApp};
 use gpui_kit::component::Theme;
 use gpui_kit::*;
 
@@ -19,9 +21,18 @@ fn main() {
     let _guard = runtime.enter();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        // 使用完整 Lucide 图标库（AllAssets），界面图标统一为 Lucide 矢量图标
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            // 快捷键绑定到根焦点上下文 "Mtool"（由 TranslatorApp 根元素持有并聚焦）
+            // 静态 KeyBinding 需写显式修饰键：macOS 用 cmd，其他平台用 ctrl
+            let start_keystroke = if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            };
+            cx.bind_keys([KeyBinding::new(start_keystroke, StartTranslation, Some("Mtool"))]);
             let dark = mtool_app::AppConfig::load().dark_mode;
             Theme::change(
                 if dark {
@@ -32,6 +43,8 @@ fn main() {
                 None,
                 cx,
             );
+            // 全项目字体统一为内嵌 MiSans：注册字体并把 UI / 等宽字体族都指向 MiSans
+            fonts::install(cx);
 
             let bounds = Bounds::centered(None, size(px(1240.), px(840.)), cx);
             let options = WindowOptions {

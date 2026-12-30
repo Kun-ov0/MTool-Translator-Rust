@@ -1,0 +1,11 @@
+# 仅跟踪界面实际内嵌的四个字重，其余格式/字重保留在本地但不用入库
+*
+!.gitignore
+!MiSans/
+MiSans/*
+!MiSans/ttf/
+MiSans/ttf/*
+!MiSans/ttf/MiSans-Regular.ttf
+!MiSans/ttf/MiSans-Medium.ttf
+!MiSans/ttf/MiSans-Semibold.ttf
+!MiSans/ttf/MiSans-Bold.ttf
