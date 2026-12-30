@@ -26,11 +26,17 @@ pub struct Tokens {
     pub warning: Hsla,
     pub info: Hsla,
     pub danger: Hsla,
+    /// 实心危险底色（关闭按钮 hover 等强提示场景，浅色主题为原色、深色主题加深以保证白图标对比度）。
+    pub danger_solid: Hsla,
     /// 可读性修正后的语义前景色（浅色主题下向 `fg` 方向加深，用于文字与图标）。
     pub success_fg: Hsla,
     pub warning_fg: Hsla,
     pub info_fg: Hsla,
     pub danger_fg: Hsla,
+    /// 危险底色上的前景色（如关闭按钮 hover 时的图标颜色，保持纯白高对比）。
+    pub on_danger: Hsla,
+    /// 通用 hover 底色（窗口控制按钮、轻量悬浮态）。
+    pub hover: Hsla,
     pub sidebar: Hsla,
     pub sidebar_fg: Hsla,
     pub sidebar_border: Hsla,
@@ -94,10 +100,13 @@ impl Tokens {
             warning: theme.warning,
             info: theme.info,
             danger: theme.danger,
+            danger_solid: theme.danger.darken(if dark { 0.35 } else { 0.05 }),
             success_fg: readable(theme.success),
             warning_fg: readable(theme.warning),
             info_fg: readable(theme.info),
             danger_fg: readable(theme.danger),
+            on_danger: white(),
+            hover: theme.secondary_hover,
             sidebar: theme.sidebar,
             sidebar_fg: theme.sidebar_foreground,
             sidebar_border: theme.sidebar_border,
@@ -191,6 +200,21 @@ impl Tokens {
     /// 状态圆点直径（0.5 × xxl）。
     pub fn dot_size(&self) -> Pixels {
         self.s_xxl * 0.5
+    }
+
+    /// 集成式标题栏高度（xxl + sm = 40px）。
+    pub fn titlebar_height(&self) -> Pixels {
+        self.s_xxl + self.s_sm
+    }
+
+    /// 标题栏品牌标记尺寸（lg + sm = 24px）。
+    pub fn titlebar_logo(&self) -> Pixels {
+        self.s_lg + self.s_sm
+    }
+
+    /// 标题栏窗口控制按钮宽度（xxl + lg = 48px）。
+    pub fn window_control_width(&self) -> Pixels {
+        self.s_xxl + self.s_lg
     }
 }
 

@@ -49,10 +49,14 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1240.), px(840.)), cx);
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                // 无边框自定义标题栏：隐藏原生系统标题栏，由应用界面顶部的集成标题栏
+                // 负责品牌区、拖动区、窗口控制按钮与窗口图标（图标见图标资源 ID 1）。
                 titlebar: Some(TitlebarOptions {
                     title: Some("MTool Translator".into()),
+                    appears_transparent: true,
                     ..Default::default()
                 }),
+                app_owns_titlebar_drag: true,
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {

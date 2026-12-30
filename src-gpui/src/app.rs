@@ -624,6 +624,10 @@ impl TranslatorApp {
         });
         app._subs.push(sub);
 
+        // 窗口大小 / 最大化状态变化时刷新界面，保证标题栏「最大化 / 还原」图标同步
+        let sub = cx.observe_window_bounds(window, |_, _, cx| cx.notify());
+        app._subs.push(sub);
+
         // 初始焦点交给根元素，保证快捷键（Ctrl+Enter 开始翻译等）立即可用
         cx.defer_in(window, |this, window, cx| {
             window.focus(&this.focus_handle, cx);

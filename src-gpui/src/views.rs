@@ -19,6 +19,7 @@ use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use mtool_app::runner::LogLevel;
 
@@ -436,13 +437,23 @@ impl Render for TranslatorApp {
                 }
             }))
             .flex()
-            .flex_row()
+            .flex_col()
             .size_full()
             .bg(t.bg)
             .text_color(t.fg)
             .font_family(t.font_sans.clone())
             .text_size(t.text_sm.size)
             .line_height(t.text_sm.line_height)
+            // ---------- 集成式标题栏（品牌 / 拖动 / 窗口控制，替代原生系统标题栏） ----------
+            .child(self.render_title_bar(window, &t))
+            // ---------- 标题栏下方：侧边导航 + 主工作区 ----------
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
             // ---------- 侧边导航（持久工作台） ----------
             .child(
                 div()
@@ -455,57 +466,6 @@ impl Render for TranslatorApp {
                     .text_color(t.sidebar_fg)
                     .border_r_1()
                     .border_color(t.sidebar_border)
-                    // 品牌区
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(t.s_sm)
-                            .px(t.s_lg)
-                            .py(t.s_lg)
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .w(t.logo_size())
-                                    .h(t.logo_size())
-                                    .flex_shrink_0()
-                                    .rounded(t.r_md)
-                                    .bg(t.primary)
-                                    .text_color(t.primary_fg)
-                                    .child(Icon::new(IconName::Languages).small()),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(t.s_xxs)
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(t.s_sm)
-                                            .child(
-                                                div()
-                                                    .text_token(&t.text_md)
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .child("MTool Studio"),
-                                            )
-                                            .child(pill("v2.1", Tone::Neutral, &t)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_token(&t.text_xs)
-                                            .text_color(t.muted_fg)
-                                            .child("Localization Workbench"),
-                                    ),
-                            ),
-                    )
-                    .child(divider(&t))
                     // 导航（pane 切换，非页面跳转）
                     .child(
                         div()
@@ -666,6 +626,159 @@ impl Render for TranslatorApp {
                             .py(t.s_lg)
                             .child(body),
                     ),
+            )
+            )
+    }
+}
+
+impl TranslatorApp {
+    /// 集成式标题栏：左侧品牌标记 + 中间拖动区 + 右侧最小化 / 最大化或还原 / 关闭按钮。
+    /// 窗口使用 `appears_transparent` 隐藏原生标题栏，标题栏融入应用界面，不再与内容分离。
+    fn render_title_bar(&self, window: &Window, t: &Tokens) -> Div {
+        let maximized = window.is_maximized();
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .w_full()
+            .h(t.titlebar_height())
+            .flex_shrink_0()
+            .bg(t.bg)
+            // 品牌区：与侧栏同宽同色，形成一体化顶栏
+            .child(
+                div()
+                    .id("titlebar-brand")
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s_sm)
+                    .h_full()
+                    .w(t.sidebar_width())
+                    .flex_shrink_0()
+                    .pl(t.s_lg)
+                    .pr(t.s_md)
+                    .bg(t.sidebar)
+                    .text_color(t.sidebar_fg)
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(t.sidebar_border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(t.titlebar_logo())
+                            .h(t.titlebar_logo())
+                            .flex_shrink_0()
+                            .rounded(t.r_md)
+                            .bg(t.primary)
+                            .text_color(t.primary_fg)
+                            .child(Icon::new(IconName::Languages).small()),
+                    )
+                    .child(
+                        div()
+                            .text_token(&t.text_md)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("MTool Studio"),
+                    )
+                    .child(pill("v2.1", Tone::Neutral, t)),
+            )
+            // 拖动区：空白区域由系统命中测试负责拖动窗口与双击最大化
+            .child(
+                div()
+                    .id("titlebar-drag")
+                    .window_control_area(WindowControlArea::Drag)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .flex_1()
+                    .h_full()
+                    .pl(t.s_xl)
+                    .child(
+                        div()
+                            .text_token(&t.text_xs)
+                            .text_color(t.muted_fg)
+                            .child("Localization Workbench"),
+                    ),
+            )
+            // 窗口控制按钮
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .h_full()
+                    .flex_shrink_0()
+                    .child(Self::window_control_button(
+                        "titlebar-min",
+                        IconName::WindowMinimize,
+                        WindowControlArea::Min,
+                        false,
+                        t,
+                    ))
+                    .child(Self::window_control_button(
+                        "titlebar-max",
+                        if maximized {
+                            IconName::WindowRestore
+                        } else {
+                            IconName::WindowMaximize
+                        },
+                        WindowControlArea::Max,
+                        false,
+                        t,
+                    ))
+                    .child(Self::window_control_button(
+                        "titlebar-close",
+                        IconName::WindowClose,
+                        WindowControlArea::Close,
+                        true,
+                        t,
+                    )),
+            )
+    }
+
+    /// 窗口控制按钮：融入主题的扁平标题栏按钮。
+    /// Windows 下由系统非客户区命中测试处理点击（HTMINBUTTON / HTMAXBUTTON / HTCLOSE）；
+    /// 其他平台（本地调试）走普通点击回调。
+    fn window_control_button(
+        id: &'static str,
+        icon: IconName,
+        area: WindowControlArea,
+        close: bool,
+        t: &Tokens,
+    ) -> Stateful<Div> {
+        let hover_bg = if close { t.danger_solid } else { t.hover };
+        let base_fg = t.muted_fg;
+        let hover_fg = if close { t.on_danger } else { t.fg };
+        div()
+            .id(id)
+            .role(Role::Button)
+            .group(id)
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(t.window_control_width())
+            .h_full()
+            .flex_shrink_0()
+            .hover(move |style| style.bg(hover_bg))
+            .window_control_area(area)
+            .when(cfg!(not(target_os = "windows")), |this| {
+                this.on_click(move |_, window, _| match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => window.remove_window(),
+                    _ => {}
+                })
+            })
+            // 直接使用 svg 元素并挂 group_hover：图标颜色才能随整个按钮的悬停状态变化
+            .child(
+                svg()
+                    .path(icon.path())
+                    .flex_shrink_0()
+                    .size(t.text_md.size)
+                    .text_color(base_fg)
+                    .group_hover(id, move |style| style.text_color(hover_fg)),
             )
     }
 }
