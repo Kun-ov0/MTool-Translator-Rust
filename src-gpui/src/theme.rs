@@ -1,4 +1,4 @@
-//! 设计 token 层（对应 CLAUDE.md 第 1 条「先 token，后数值」）。
+﻿//! 设计 token 层（对应 CLAUDE.md 第 1 条「先 token，后数值」）。
 //!
 //! 组件代码（`views.rs`）只能通过这里的语义 token 取颜色、圆角、间距、字号与布局尺寸：
 //! - 颜色角色（页面背景 / 卡片 / 文字 / 边框 / 主色 / 语义状态色 / 侧栏）来自 `gpui-kit` 的 `Theme`；
@@ -142,9 +142,10 @@ impl Tokens {
 
     // ---- 布局尺寸：一律由间距档位派生，组件层不出现裸 px 数值 ----
 
-    /// 侧边导航栏宽度（8 × xxl）。
+    /// 侧边导航栏宽度（6 × xxl + xl = 216px）：
+    /// 贴合品牌标题（logo + 名称 + 版本徽标）与导航项内容，避免右侧留白过多。
     pub fn sidebar_width(&self) -> Pixels {
-        self.s_xxl * 8.0
+        self.s_xxl * 6.0 + self.s_xl
     }
 
     /// 工作台右侧栏 / 设置右侧栏宽度（11 × xxl）。
