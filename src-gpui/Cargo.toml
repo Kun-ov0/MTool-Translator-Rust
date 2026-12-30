@@ -17,3 +17,7 @@ serde_json.workspace = true
 tokio.workspace = true
 tracing-subscriber.workspace = true
 chrono.workspace = true
+
+# Windows 可执行文件资源（应用图标）：仅在 Windows 目标下由 build.rs 编译进 exe
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3.0.12"

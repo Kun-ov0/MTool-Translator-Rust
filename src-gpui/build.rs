@@ -23,6 +23,17 @@ const FONT_WEIGHTS: [(&str, u16, &str); 4] = [
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
+    // Windows 资源：将应用图标（ICON 组 ID = 1）编译进 exe，
+    // 供资源管理器、任务栏、Alt-Tab 与 GPUI 平台层加载窗口图标使用。
+    #[cfg(target_os = "windows")]
+    {
+        println!("cargo:rerun-if-changed=assets/app.rc");
+        println!("cargo:rerun-if-changed=assets/app.ico");
+        embed_resource::compile("assets/app.rc", embed_resource::NONE)
+            .manifest_required()
+            .unwrap_or_else(|err| panic!("编译 Windows 应用图标资源失败: {err:?}"));
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let font_dir = manifest_dir
         .join("..")

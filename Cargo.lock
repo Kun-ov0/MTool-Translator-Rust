@@ -4269,6 +4269,7 @@ name = "mtool-translator"
 version = "2.1.0"
 dependencies = [
  "chrono",
+ "embed-resource",
  "gpui-kit",
  "mtool-app",
  "mtool-core",

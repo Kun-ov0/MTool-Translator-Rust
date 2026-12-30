@@ -1,0 +1,4 @@
+// Windows 可执行文件资源：应用图标（RT_GROUP_ICON 默认组 ID = 1）。
+// GPUI 的 Windows 平台层从当前 exe 模块按资源 ID 1 加载窗口 / 任务栏图标，
+// 因此这里的图标组 ID 必须保持为 1。
+1 ICON "app.ico"
