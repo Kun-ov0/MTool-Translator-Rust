@@ -1,379 +1,389 @@
-﻿//! 页面渲染：工作台、引擎配置、术语表、质量检测、设置。
+﻿//! 界面渲染：单窗口工作台壳层 + 各 pane（工作台 / 工具箱 / 引擎配置 / 术语表 / 质量检测 / 设置）。
 //!
-//! 设计语言「极光工作台 / Aurora Studio」：
-//! - 渐变画布背景 + 悬浮侧栏 + 玻璃质感流水线横幅
-//! - 统一图标磁贴卡片头、12/16px 圆角、内嵌面板、柔和投影
-//! - 工作台「左侧配置 + 右侧驾驶舱（进度/统计/终端日志）」双栏
-//! - 浅色 / 深色两套完整配色，终端日志面板恒为深色以保持对比度
+//! 遵循 CLAUDE.md 的设计约束：
+//! - 颜色、圆角、间距、字号、布局尺寸全部来自 `crate::theme::Tokens`，组件代码不出现裸数值；
+//! - 单窗口工作台：左侧导航切换 pane，主区是唯一内容滚动所有者（`pane_scroll`）；
+//! - 每行只保留一个可见主操作，次要命令收进 `DropdownMenu`（触发按钮常驻可见）；
+//! - 统一状态表达（运行中 / 完成 / 已停止 / 失败 / 空 / 禁用），图标全部使用 Lucide；
+//! - 可点击元素统一走 Button / 下拉项（箭头光标、Tab 可聚焦、Enter/Space 可触发）。
 
-use crate::app::{page_icon_text, page_title, Page, TranslatorApp};
+use crate::app::{Pane, StartTranslation, TranslatorApp};
+use crate::theme::{TextTokenExt, Tokens};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::progress::Progress;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::{Disableable, Sizable};
+use gpui_kit::component::{Disableable, Icon, Selectable, Sizable};
 use gpui_kit::*;
 use mtool_app::runner::LogLevel;
 
-#[derive(Clone, Copy)]
-struct Colors {
-    bg_top: Hsla,
-    bg_bottom: Hsla,
-    sidebar: Hsla,
-    panel: Hsla,
-    panel_alt: Hsla,
-    border: Hsla,
-    text: Hsla,
-    muted: Hsla,
-    faint: Hsla,
-    accent: Hsla,
-    accent2: Hsla,
-    accent_soft: Hsla,
-    cyan: Hsla,
-    success: Hsla,
-    warn: Hsla,
-    error: Hsla,
-    glow_a: Hsla,
-    glow_b: Hsla,
-    hero_from: Hsla,
-    hero_to: Hsla,
-    term_bg: Hsla,
-    term_border: Hsla,
-    term_text: Hsla,
-    term_muted: Hsla,
+// ==================== 基础设计组件（全部由 token 驱动） ====================
+
+/// 语义状态色调：运行中 / 信息 / 成功 / 警告 / 失败 / 中性。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Neutral,
+    Info,
+    Running,
+    Success,
+    Warning,
+    Danger,
 }
 
-fn palette(dark: bool) -> Colors {
-    if dark {
-        let accent: Hsla = rgb(0x6b9bff).into();
-        let accent2: Hsla = rgb(0xa78bfa).into();
-        let cyan: Hsla = rgb(0x22d3ee).into();
-        Colors {
-            bg_top: rgb(0x060a14).into(),
-            bg_bottom: rgb(0x0b1324).into(),
-            sidebar: rgb(0x0c1322).into(),
-            panel: rgb(0x0f172a).into(),
-            panel_alt: rgb(0x141f36).into(),
-            border: rgb(0x1e2c48).into(),
-            text: rgb(0xf1f5ff).into(),
-            muted: rgb(0x94a6c6).into(),
-            faint: rgb(0x64769a).into(),
-            accent,
-            accent2,
-            accent_soft: rgb(0x17264a).into(),
-            cyan,
-            success: rgb(0x34d399).into(),
-            warn: rgb(0xfbbf24).into(),
-            error: rgb(0xfb7185).into(),
-            glow_a: accent2.opacity(0.22),
-            glow_b: cyan.opacity(0.14),
-            hero_from: rgb(0x121f42).into(),
-            hero_to: rgb(0x241b4d).into(),
-            term_bg: rgb(0x070c18).into(),
-            term_border: rgb(0x1b2946).into(),
-            term_text: rgb(0xcbd5e1).into(),
-            term_muted: rgb(0x7c8ba8).into(),
+impl Tone {
+    /// 文本 / 图标前景色（浅色主题下已做可读性加深）。
+    fn fg(self, t: &Tokens) -> Hsla {
+        match self {
+            Tone::Neutral => t.muted_fg,
+            Tone::Info | Tone::Running => t.info_fg,
+            Tone::Success => t.success_fg,
+            Tone::Warning => t.warning_fg,
+            Tone::Danger => t.danger_fg,
         }
-    } else {
-        let accent: Hsla = rgb(0x3f5bf6).into();
-        let accent2: Hsla = rgb(0x7c5cff).into();
-        let cyan: Hsla = rgb(0x0891b2).into();
-        Colors {
-            bg_top: rgb(0xf4f6fc).into(),
-            bg_bottom: rgb(0xeef1fa).into(),
-            sidebar: rgb(0xffffff).into(),
-            panel: rgb(0xffffff).into(),
-            panel_alt: rgb(0xf5f7fc).into(),
-            border: rgb(0xe2e8f3).into(),
-            text: rgb(0x0f172a).into(),
-            muted: rgb(0x5b6b85).into(),
-            faint: rgb(0x8a99b5).into(),
-            accent,
-            accent2,
-            accent_soft: rgb(0xeef1ff).into(),
-            cyan,
-            success: rgb(0x059669).into(),
-            warn: rgb(0xd97706).into(),
-            error: rgb(0xe11d48).into(),
-            glow_a: accent2.opacity(0.20),
-            glow_b: cyan.opacity(0.12),
-            hero_from: rgb(0xe9efff).into(),
-            hero_to: rgb(0xf4edff).into(),
-            term_bg: rgb(0x0a1020).into(),
-            term_border: rgb(0x1e2a45).into(),
-            term_text: rgb(0xcbd5e1).into(),
-            term_muted: rgb(0x7c8ba8).into(),
+    }
+
+    /// 原始语义色（用于圆点、边框与浅底色）。
+    fn raw(self, t: &Tokens) -> Hsla {
+        match self {
+            Tone::Neutral => t.muted,
+            Tone::Info | Tone::Running => t.info,
+            Tone::Success => t.success,
+            Tone::Warning => t.warning,
+            Tone::Danger => t.danger,
+        }
+    }
+
+    fn icon(self) -> IconName {
+        match self {
+            Tone::Neutral | Tone::Info => IconName::Info,
+            Tone::Running => IconName::LoaderCircle,
+            Tone::Success => IconName::CircleCheck,
+            Tone::Warning => IconName::TriangleAlert,
+            Tone::Danger => IconName::CircleX,
         }
     }
 }
 
-fn page_subtitle(page: Page) -> &'static str {
-    match page {
-        Page::Workbench => "导入 MTool JSON，配置翻译流水线并实时监控进度",
-        Page::Toolbox => "原生 Rust 插件：文本提取、内嵌汉化、XUnity 注入与万能本地化",
-        Page::Engine => "管理翻译引擎、凭据与连接参数",
-        Page::Glossary => "维护术语对照，翻译时自动注入相关条目",
-        Page::Quality => "扫描译文质量问题，并进行语义校准",
-        Page::Settings => "外观、语义校准、通知、插件与更新",
-    }
-}
-
-// ==================== 基础视觉组件 ====================
-
-/// 双色线性渐变（gpui 0.3 的 linear_gradient 需要显式 LinearColorStop）。
-fn grad(angle: f32, from: Hsla, to: Hsla) -> Background {
-    linear_gradient(angle, linear_color_stop(from, 0.0), linear_color_stop(to, 1.0))
-}
-
-fn card(c: Colors) -> Div {
+fn dot(color: Hsla, t: &Tokens) -> Div {
     div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .p_5()
-        .rounded(px(16.))
-        .border_1()
-        .border_color(c.border)
-        .bg(c.panel)
-        .shadow_sm()
-}
-
-/// 带极光渐变与柔光圆斑的主视觉卡片（流水线横幅 / 任务进度 / 引擎横幅 / 术语统计）。
-fn hero_card(c: Colors) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_4()
-        .p_5()
-        .rounded(px(18.))
-        .border_1()
-        .border_color(c.accent.opacity(0.30))
-        .bg(grad(130., c.hero_from, c.hero_to))
-        .shadow_lg()
-        .relative()
-        .overflow_hidden()
-}
-
-fn glow(size: f32, color: Hsla, top: f32, right: f32) -> Div {
-    div()
-        .absolute()
-        .top(px(top))
-        .right(px(right))
-        .w(px(size))
-        .h(px(size))
-        .rounded(px(size / 2.0))
+        .w(t.dot_size())
+        .h(t.dot_size())
+        .rounded(t.r_full)
         .bg(color)
+        .flex_shrink_0()
 }
 
-fn icon_tile(glyph: &'static str, from: Hsla, to: Hsla, _c: Colors) -> Div {
+/// 卡片：唯一的常规内容容器。
+fn card(t: &Tokens) -> Div {
     div()
         .flex()
-        .items_center()
-        .justify_center()
-        .w(px(34.))
-        .h(px(34.))
-        .flex_shrink_0()
-        .rounded(px(10.))
-        .bg(grad(135., from.opacity(0.24), to.opacity(0.16)))
+        .flex_col()
+        .gap(t.s_md)
+        .p(t.s_lg)
+        .rounded(t.r_xl)
         .border_1()
-        .border_color(from.opacity(0.32))
-        .text_color(from)
-        .text_size(px(16.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(glyph)
+        .border_color(t.border)
+        .bg(t.card)
 }
 
-fn icon_tile_sm(glyph: &'static str, from: Hsla, to: Hsla, _c: Colors) -> Div {
+/// 内嵌面板：卡片内的次级分组（配置子项、统计格、列表条目）。
+fn panel(t: &Tokens) -> Div {
     div()
         .flex()
-        .items_center()
-        .justify_center()
-        .w(px(28.))
-        .h(px(28.))
-        .flex_shrink_0()
-        .rounded(px(8.))
-        .bg(grad(135., from.opacity(0.22), to.opacity(0.14)))
+        .flex_col()
+        .gap(t.s_sm)
+        .p(t.s_md)
+        .rounded(t.r_lg)
         .border_1()
-        .border_color(from.opacity(0.28))
-        .text_color(from)
-        .text_size(px(13.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(glyph)
+        .border_color(t.border)
+        .bg(t.subtle)
 }
 
-fn section_head(glyph: &'static str, title: &'static str, subtitle: Option<&'static str>, c: Colors) -> Div {
+fn divider(t: &Tokens) -> Div {
+    div().w_full().border_t_1().border_color(t.border)
+}
+
+/// 卡片标题区：标题（md 半粗）+ 可选说明（xs 弱化）。
+fn section_head(t: &Tokens, title: &'static str, subtitle: Option<&'static str>) -> Div {
     let mut col = div()
         .flex()
         .flex_col()
-        .gap_1()
+        .gap(t.s_xxs)
         .min_w_0()
-        .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text).child(title));
-    if let Some(s) = subtitle {
-        col = col.child(div().text_size(px(12.)).text_color(c.muted).child(s));
-    }
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_3()
-        .child(icon_tile(glyph, c.accent, c.accent2, c))
-        .child(col)
-}
-
-fn hint(text: impl Into<SharedString>, c: Colors) -> impl IntoElement {
-    div().text_size(px(12.)).text_color(c.muted).child(text.into())
-}
-
-fn faint(text: impl Into<SharedString>, c: Colors) -> impl IntoElement {
-    div().text_size(px(11.)).text_color(c.faint).child(text.into())
-}
-
-fn divider(c: Colors) -> Div {
-    div().h(px(1.)).w_full().bg(c.border)
-}
-
-fn inset(c: Colors) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded(px(12.))
-        .bg(c.panel_alt)
-        .border_1()
-        .border_color(c.border)
-}
-
-fn glass(c: Colors) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap_2()
-        .p_3()
-        .rounded(px(12.))
-        .bg(c.panel.opacity(0.62))
-        .border_1()
-        .border_color(c.border)
-}
-
-fn field(label: impl Into<SharedString>, input: impl IntoElement, c: Colors) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .flex_1()
-        .min_w_0()
-        .child(div().text_size(px(12.)).text_color(c.muted).child(label.into()))
-        .child(input)
-}
-
-fn col_field(label: impl Into<SharedString>, input: impl IntoElement, width: f32, c: Colors) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .w(px(width))
-        .flex_shrink_0()
-        .child(div().text_size(px(12.)).text_color(c.muted).child(label.into()))
-        .child(input)
-}
-
-fn badge(text: impl Into<SharedString>, fg: Hsla, bg: Hsla, c: Colors) -> Div {
-    badge_el(text.into(), fg, bg, c)
-}
-
-fn badge_el(child: impl IntoElement, fg: Hsla, bg: Hsla, c: Colors) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_1()
-        .px_2()
-        .py_1()
-        .rounded(px(999.))
-        .bg(bg)
-        .border_1()
-        .border_color(c.border)
-        .text_size(px(11.))
-        .text_color(fg)
-        .child(child)
-}
-
-fn dot(color: Hsla) -> Div {
-    div().w(px(7.)).h(px(7.)).rounded(px(4.)).bg(color).flex_shrink_0()
-}
-
-fn stat_tile(label: &'static str, value: String, value_color: Hsla, c: Colors) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .w(px(142.))
-        .p_3()
-        .rounded(px(10.))
-        .bg(c.panel.opacity(0.62))
-        .border_1()
-        .border_color(c.border)
-        .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).text_color(value_color).child(value))
-        .child(div().text_size(px(11.)).text_color(c.faint).child(label))
-}
-
-fn kv_row(label: &'static str, value: String, c: Colors) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_row()
-        .gap_3()
-        .items_start()
-        .child(div().w(px(76.)).flex_shrink_0().text_size(px(12.)).text_color(c.faint).child(label))
-        .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c.text).child(value))
-}
-
-/// 流水线横幅中的一个阶段节点。
-fn stage_chip(glyph: &'static str, label: &'static str, value: String, c: Colors) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .flex_1()
-        .min_w_0()
-        .p_3()
-        .rounded(px(12.))
-        .bg(c.panel.opacity(0.66))
-        .border_1()
-        .border_color(c.accent.opacity(0.22))
-        .child(icon_tile_sm(glyph, c.accent, c.accent2, c))
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap_1()
+                .text_token(&t.text_md)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.fg)
+                .child(title),
+        );
+    if let Some(s) = subtitle {
+        col = col.child(div().text_token(&t.text_xs).text_color(t.muted_fg).child(s));
+    }
+    col
+}
+
+fn hint(text: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .text_token(&t.text_xs)
+        .text_color(t.muted_fg)
+        .child(text.into())
+}
+
+fn faint(text: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .text_token(&t.text_xs)
+        .text_color(t.muted_fg.opacity(0.75))
+        .child(text.into())
+}
+
+/// 带说明文字的字段（占满剩余宽度）。
+fn field(label: impl Into<SharedString>, input: impl IntoElement, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(t.s_xs)
+        .flex_1()
+        .min_w_0()
+        .child(div().text_token(&t.text_xs).text_color(t.muted_fg).child(label.into()))
+        .child(input)
+}
+
+/// 固定宽度的字段（宽度只接受布局 token）。
+fn col_field(label: impl Into<SharedString>, input: impl IntoElement, width: Pixels, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(t.s_xs)
+        .w(width)
+        .flex_shrink_0()
+        .child(div().text_token(&t.text_xs).text_color(t.muted_fg).child(label.into()))
+        .child(input)
+}
+
+fn kv_row(label: &'static str, value: String, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .gap(t.s_md)
+        .items_start()
+        .child(
+            div()
+                .w(t.label_width())
+                .flex_shrink_0()
+                .text_token(&t.text_xs)
+                .text_color(t.muted_fg)
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
                 .min_w_0()
-                .child(div().text_size(px(10.)).text_color(c.faint).child(label))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c.text)
-                        .child(value),
-                ),
+                .text_token(&t.text_xs)
+                .text_color(t.fg)
+                .child(value),
         )
 }
 
-fn connector(c: Colors) -> Div {
-    div().w(px(14.)).h(px(2.)).rounded(px(1.)).flex_shrink_0().bg(c.accent.opacity(0.35))
+/// 状态徽标（纯文本）。
+fn pill(text: impl Into<SharedString>, tone: Tone, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s_xs)
+        .px(t.s_sm)
+        .py(t.s_xxs)
+        .rounded(t.r_full)
+        .bg(if tone == Tone::Neutral {
+            t.subtle
+        } else {
+            tone.raw(t).opacity(0.12)
+        })
+        .border_1()
+        .border_color(if tone == Tone::Neutral {
+            t.border
+        } else {
+            tone.raw(t).opacity(0.28)
+        })
+        .text_token(&t.text_xs)
+        .text_color(tone.fg(t))
+        .child(text.into())
 }
 
-fn cap_chip(label: &'static str, ok: bool, c: Colors) -> Div {
-    badge(
-        label,
-        if ok { c.success } else { c.faint },
-        if ok { c.success.opacity(0.12) } else { c.panel.opacity(0.55) },
-        c,
-    )
+/// 带状态圆点的徽标。
+fn pill_with_dot(text: impl Into<SharedString>, tone: Tone, t: &Tokens) -> Div {
+    let color = tone.raw(t);
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s_xs)
+        .px(t.s_sm)
+        .py(t.s_xxs)
+        .rounded(t.r_full)
+        .bg(if tone == Tone::Neutral {
+            t.subtle
+        } else {
+            tone.raw(t).opacity(0.12)
+        })
+        .border_1()
+        .border_color(if tone == Tone::Neutral {
+            t.border
+        } else {
+            tone.raw(t).opacity(0.28)
+        })
+        .text_token(&t.text_xs)
+        .text_color(tone.fg(t))
+        .child(dot(color, t))
+        .child(text.into())
 }
+
+/// 带 Lucide 图标的徽标。
+fn pill_with_icon(text: impl Into<SharedString>, icon: IconName, tone: Tone, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s_xs)
+        .px(t.s_sm)
+        .py(t.s_xxs)
+        .rounded(t.r_full)
+        .bg(if tone == Tone::Neutral {
+            t.subtle
+        } else {
+            tone.raw(t).opacity(0.12)
+        })
+        .border_1()
+        .border_color(if tone == Tone::Neutral {
+            t.border
+        } else {
+            tone.raw(t).opacity(0.28)
+        })
+        .text_token(&t.text_xs)
+        .text_color(tone.fg(t))
+        .child(Icon::new(icon).xsmall())
+        .child(text.into())
+}
+
+/// 一致的状态提示条：语义色图标 + 语义色边框，文本保持正文色以保证可读性。
+fn state_note(tone: Tone, msg: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(t.s_sm)
+        .w_full()
+        .px(t.s_md)
+        .py(t.s_sm)
+        .rounded(t.r_md)
+        .bg(tone.raw(t).opacity(0.08))
+        .border_1()
+        .border_color(tone.raw(t).opacity(0.30))
+        .child(Icon::new(tone.icon()).xsmall().mt(t.s_xxs).text_color(tone.fg(t)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_token(&t.text_sm)
+                .text_color(t.fg)
+                .child(msg.into()),
+        )
+}
+
+/// 统一的空状态：Lucide 图标 + 弱化说明，居中展示。
+fn empty_state(icon: IconName, text: &'static str, height: Pixels, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(t.s_sm)
+        .w_full()
+        .h(height)
+        .child(Icon::new(icon).large().text_color(t.muted_fg.opacity(0.6)))
+        .child(hint(text, t))
+}
+
+/// 引擎能力徽标：满足为成功色 + Check，不需要为中性色 + Minus。
+fn cap_chip(label: &'static str, ok: bool, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s_xs)
+        .px(t.s_sm)
+        .py(t.s_xxs)
+        .rounded(t.r_full)
+        .bg(if ok { t.success.opacity(0.10) } else { t.subtle })
+        .border_1()
+        .border_color(if ok { t.success.opacity(0.28) } else { t.border })
+        .text_token(&t.text_xs)
+        .text_color(if ok { t.success_fg } else { t.muted_fg })
+        .child(Icon::new(if ok { IconName::Check } else { IconName::Minus }).xsmall())
+        .child(label)
+}
+
+/// 侧栏导航项：Button ghost + selected 态，箭头光标，Tab 可聚焦，Enter/Space 可触发。
+fn nav_item(pane: Pane, active: bool, idx: usize, t: &Tokens, cx: &mut Context<TranslatorApp>) -> Button {
+    let text_color = if active { t.sidebar_accent_fg } else { t.sidebar_fg };
+    Button::new(("nav", idx))
+        .ghost()
+        .selected(active)
+        .w_full()
+        .h(t.s_xxl)
+        .px(t.s_sm)
+        .rounded(t.r_md)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(t.s_sm)
+                .child(Icon::new(pane.icon()).small().text_color(text_color))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_token(&t.text_sm)
+                        .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                        .text_color(text_color)
+                        .child(pane.title()),
+                )
+                .children(active.then(|| dot(t.sidebar_accent_fg, t))),
+        )
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.pane = pane;
+            cx.notify();
+            // 切换 pane 后把焦点交还根元素，保持快捷键上下文一致
+            window.focus(&this.focus_handle, cx);
+        }))
+}
+
+impl TranslatorApp {
+    /// 顶栏与进度卡片共用的任务状态（运行中 / 失败 / 已停止 / 已完成 / 就绪）。
+    fn job_state(&self) -> (Tone, &'static str) {
+        if self.job_running {
+            (Tone::Running, "运行中")
+        } else if self.last_job_failed {
+            (Tone::Danger, "失败")
+        } else if self.summary.as_ref().is_some_and(|s| s.output_path.is_empty()) {
+            (Tone::Warning, "已停止")
+        } else if self.summary.is_some() {
+            (Tone::Success, "已完成")
+        } else {
+            (Tone::Neutral, "就绪")
+        }
+    }
+}
+
+// ==================== 壳层与渲染入口 ====================
 
 impl Render for TranslatorApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -401,221 +411,176 @@ impl Render for TranslatorApp {
             self.tool_trans_input.update(cx, |s, cx| s.set_value(path, window, cx));
         }
 
-        let c = palette(self.dark_mode);
-        let page = self.page;
+        let t = Tokens::from_app(cx);
+        let pane = self.pane;
 
-        let body: AnyElement = match page {
-            Page::Workbench => self.render_workbench(c, cx).into_any_element(),
-            Page::Toolbox => self.render_toolbox(c, cx).into_any_element(),
-            Page::Engine => self.render_engine(c, cx).into_any_element(),
-            Page::Glossary => self.render_glossary(c, cx).into_any_element(),
-            Page::Quality => self.render_quality(c, cx).into_any_element(),
-            Page::Settings => self.render_settings(window, c, cx).into_any_element(),
+        let body: AnyElement = match pane {
+            Pane::Workbench => self.render_workbench(&t, cx).into_any_element(),
+            Pane::Toolbox => self.render_toolbox(&t, cx).into_any_element(),
+            Pane::Engine => self.render_engine(&t, cx).into_any_element(),
+            Pane::Glossary => self.render_glossary(&t, cx).into_any_element(),
+            Pane::Quality => self.render_quality(&t, cx).into_any_element(),
+            Pane::Settings => self.render_settings(&t, cx).into_any_element(),
         };
 
-        let cancelled_summary = self
-            .summary
-            .as_ref()
-            .is_some_and(|s| s.output_path.is_empty());
-        let (state_label, state_color, state_bg) = if self.job_running {
-            ("运行中", c.accent, c.accent_soft)
-        } else if cancelled_summary {
-            ("已停止", c.warn, c.warn.opacity(0.14))
-        } else if self.summary.is_some() {
-            ("已完成", c.success, c.success.opacity(0.12))
-        } else {
-            ("就绪", c.muted, c.panel_alt)
-        };
+        let (state_tone, state_label) = self.job_state();
 
         div()
-            .relative()
-            .overflow_hidden()
+            .id("mtool-root")
+            // 焦点所有者：根元素；键盘上下文 "Mtool" 上绑定 Ctrl+Enter → StartTranslation
+            .key_context("Mtool")
+            .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &StartTranslation, window, cx| {
+                if this.pane == Pane::Workbench {
+                    this.start_translation(window, cx);
+                }
+            }))
             .flex()
             .flex_row()
             .size_full()
-            .bg(grad(155., c.bg_top, c.bg_bottom))
-            .text_color(c.text)
-            .font_family("Microsoft YaHei UI")
-            // ---------- 悬浮侧边栏 ----------
+            .bg(t.bg)
+            .text_color(t.fg)
+            .font_family(t.font_sans.clone())
+            .text_size(t.text_sm.size)
+            .line_height(t.text_sm.line_height)
+            // ---------- 侧边导航（持久工作台） ----------
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .w(px(238.))
-                    .flex_shrink_0()
+                    .w(t.sidebar_width())
                     .h_full()
-                    .pl_3()
-                    .py_3()
-                    .pr_1()
+                    .flex_shrink_0()
+                    .bg(t.sidebar)
+                    .text_color(t.sidebar_fg)
+                    .border_r_1()
+                    .border_color(t.sidebar_border)
+                    // 品牌区
                     .child(
                         div()
-                            .relative()
-                            .overflow_hidden()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(t.s_sm)
+                            .px(t.s_lg)
+                            .py(t.s_lg)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .w(t.logo_size())
+                                    .h(t.logo_size())
+                                    .flex_shrink_0()
+                                    .rounded(t.r_md)
+                                    .bg(t.primary)
+                                    .text_color(t.primary_fg)
+                                    .child(Icon::new(IconName::Languages).small()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(t.s_xxs)
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(t.s_sm)
+                                            .child(
+                                                div()
+                                                    .text_token(&t.text_md)
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child("MTool Studio"),
+                                            )
+                                            .child(pill("v2.1", Tone::Neutral, &t)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_token(&t.text_xs)
+                                            .text_color(t.muted_fg)
+                                            .child("Localization Workbench"),
+                                    ),
+                            ),
+                    )
+                    .child(divider(&t))
+                    // 导航（pane 切换，非页面跳转）
+                    .child(
+                        div()
                             .flex()
                             .flex_col()
-                            .flex_1()
-                            .rounded(px(18.))
+                            .gap(t.s_xxs)
+                            .px(t.s_sm)
+                            .py(t.s_md)
+                            .child(
+                                div()
+                                    .px(t.s_sm)
+                                    .pb(t.s_xs)
+                                    .text_token(&t.text_xs)
+                                    .text_color(t.muted_fg)
+                                    .child("工作区"),
+                            )
+                            .children(Pane::ALL.into_iter().enumerate().map(|(idx, p)| {
+                                nav_item(p, p == pane, idx, &t, cx)
+                            })),
+                    )
+                    .child(div().flex_1())
+                    // 底部：当前引擎摘要
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(t.s_xs)
+                            .mx(t.s_md)
+                            .mb(t.s_sm)
+                            .p(t.s_md)
+                            .rounded(t.r_md)
                             .border_1()
-                            .border_color(c.border)
-                            .bg(c.sidebar)
-                            .shadow_lg()
-                            // 品牌区
+                            .border_color(t.sidebar_border)
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_3()
-                                    .px_4()
-                                    .pt_5()
-                                    .pb_4()
+                                    .gap(t.s_xs)
+                                    .child(dot(t.success, &t))
                                     .child(
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(40.))
-                                            .h(px(40.))
-                                            .flex_shrink_0()
-                                            .rounded(px(12.))
-                                            .bg(grad(135., c.accent, c.accent2))
-                                            .shadow_md()
-                                            .text_color(rgb(0xffffff))
-                                            .text_size(px(19.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child("M"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .min_w_0()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(16.))
-                                                            .font_weight(FontWeight::BOLD)
-                                                            .text_color(c.text)
-                                                            .child("MTool Studio"),
-                                                    )
-                                                    .child(badge("v2.1", c.accent, c.accent_soft, c)),
-                                            )
-                                            .child(div().text_size(px(11.)).text_color(c.faint).child("Localization Workbench")),
+                                            .text_token(&t.text_xs)
+                                            .text_color(t.muted_fg)
+                                            .child("当前翻译引擎"),
                                     ),
                             )
-                            .child(div().px_4().child(divider(c)))
-                            // 导航
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .px_3()
-                                    .py_4()
-                                    .child(div().px_3().pb_2().text_size(px(10.)).text_color(c.faint).child("工作区导航"))
-                                    .children(
-                                        [Page::Workbench, Page::Toolbox, Page::Engine, Page::Glossary, Page::Quality, Page::Settings]
-                                            .into_iter()
-                                            .enumerate()
-                                            .map(|(idx, p)| {
-                                                let active = p == page;
-                                                let target = p;
-                                                div()
-                                                    .id(("nav", idx))
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_3()
-                                                    .px_3()
-                                                    .py_2()
-                                                    .rounded(px(11.))
-                                                    .cursor_pointer()
-                                                    .text_size(px(13.))
-                                                    .bg(if active {
-                                                        grad(95., c.accent.opacity(0.20), c.accent2.opacity(0.10))
-                                                    } else {
-                                                        grad(95., c.sidebar, c.sidebar)
-                                                    })
-                                                    .border_1()
-                                                    .border_color(if active { c.accent.opacity(0.34) } else { c.sidebar })
-                                                    .text_color(if active { c.accent } else { c.muted })
-                                                    .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
-                                                    .child(
-                                                        div()
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .w(px(26.))
-                                                            .h(px(26.))
-                                                            .rounded(px(8.))
-                                                            .bg(if active { c.accent.opacity(0.18) } else { c.panel_alt })
-                                                            .text_size(px(12.))
-                                                            .child(page_icon_text(p)),
-                                                    )
-                                                    .child(page_title(p))
-                                                    .children(active.then(|| div().flex_1().flex().justify_end().child(dot(c.accent))))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.page = target;
-                                                        cx.notify();
-                                                    }))
-                                            }),
-                                    ),
+                                    .text_token(&t.text_sm)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.sidebar_fg)
+                                    .child(self.config.engine.kind.display_name()),
                             )
-                            .child(div().flex_1())
-                            // 底部引擎状态卡
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .px_4()
-                                    .pb_4()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_2()
-                                            .p_3()
-                                            .rounded(px(12.))
-                                            .bg(grad(135., c.accent.opacity(0.16), c.accent2.opacity(0.08)))
-                                            .border_1()
-                                            .border_color(c.accent.opacity(0.25))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(dot(c.accent))
-                                                    .child(faint("当前翻译引擎", c)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(13.))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(c.text)
-                                                    .child(self.config.engine.kind.display_name()),
-                                            )
-                                            .child(faint(
-                                                if self.config.engine.model.is_empty() {
-                                                    "默认模型".to_string()
-                                                } else {
-                                                    self.config.engine.model.clone()
-                                                },
-                                                c,
-                                            )),
-                                    )
-                                    .child(div().text_size(px(10.5)).text_color(c.faint).child("配置保存在 %APPDATA%\\MTool-Translator")),
+                                    .text_token(&t.text_xs)
+                                    .text_color(t.muted_fg)
+                                    .child(if self.config.engine.model.is_empty() {
+                                        "默认模型".to_string()
+                                    } else {
+                                        self.config.engine.model.clone()
+                                    }),
                             ),
+                    )
+                    .child(
+                        div()
+                            .px(t.s_lg)
+                            .pb(t.s_md)
+                            .text_token(&t.text_xs)
+                            .text_color(t.muted_fg)
+                            .child("配置保存在 %APPDATA%\\MTool-Translator"),
                     ),
             )
-            // ---------- 主内容区 ----------
+            // ---------- 主工作区 ----------
             .child(
                 div()
                     .flex()
@@ -623,115 +588,144 @@ impl Render for TranslatorApp {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    // 顶栏
+                    // 顶栏：标题 + 引擎 / 任务状态 + 主题切换
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap_4()
-                            .px_6()
-                            .pt_5()
-                            .pb_3()
+                            .gap(t.s_lg)
+                            .px(t.s_xl)
+                            .py(t.s_lg)
+                            .border_b_1()
+                            .border_color(t.border)
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap(t.s_xxs)
                                     .min_w_0()
                                     .child(
                                         div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(dot(c.accent2))
-                                            .child(div().text_size(px(10.5)).text_color(c.faint).child("MTOOL STUDIO · 本地化工作台")),
+                                            .text_token(&t.text_xl)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.fg)
+                                            .child(pane.title()),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(26.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(c.text)
-                                            .child(page_title(page)),
-                                    )
-                                    .child(div().text_size(px(12.5)).text_color(c.muted).child(page_subtitle(page))),
+                                            .text_token(&t.text_sm)
+                                            .text_color(t.muted_fg)
+                                            .child(pane.subtitle()),
+                                    ),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap_2()
+                                    .gap(t.s_sm)
                                     .flex_shrink_0()
+                                    .child(pill_with_icon(
+                                        self.config.engine.kind.display_name(),
+                                        IconName::Cpu,
+                                        Tone::Neutral,
+                                        &t,
+                                    ))
+                                    .child(pill_with_dot(state_label, state_tone, &t))
                                     .child(
                                         Button::new("theme-toggle")
-                                            .outline()
+                                            .ghost()
                                             .small()
-                                            .label(if self.dark_mode { "☀ 浅色" } else { "☾ 深色" })
+                                            .icon(Icon::new(if self.dark_mode {
+                                                IconName::Sun
+                                            } else {
+                                                IconName::Moon
+                                            }))
+                                            .label(if self.dark_mode { "浅色" } else { "深色" })
+                                            .tooltip("切换浅色 / 深色主题")
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let next = !this.dark_mode;
                                                 this.set_dark_mode(next, window, cx);
                                             })),
-                                    )
-                                    .child(badge_el(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(dot(c.accent))
-                                            .child(self.config.engine.kind.display_name()),
-                                        c.muted,
-                                        c.panel,
-                                        c,
-                                    ))
-                                    .child(badge_el(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(dot(state_color))
-                                            .child(state_label),
-                                        if self.job_running {
-                                            c.accent
-                                        } else if cancelled_summary {
-                                            c.warn
-                                        } else if self.summary.is_some() {
-                                            c.success
-                                        } else {
-                                            c.muted
-                                        },
-                                        state_bg,
-                                        c,
-                                    )),
+                                    ),
                             ),
                     )
+                    // 内容区：滚动所有者 pane_scroll
                     .child(
                         div()
-                            .id("page-body")
+                            .id("pane-body")
                             .flex()
                             .flex_col()
-                            .gap_4()
-                            .px_6()
-                            .pt_2()
-                            .pb_6()
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
+                            .track_scroll(&self.pane_scroll)
+                            .px(t.s_xl)
+                            .py(t.s_lg)
                             .child(body),
                     ),
             )
     }
 }
 
-impl TranslatorApp {
-    fn render_workbench(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let cfg = self.collect_config(cx);
+/// 流水线摘要中的元信息格（label + value + Lucide 图标，中性底色）。
+fn meta_cell(t: &Tokens, label: &'static str, value: String, icon: IconName) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(t.s_sm)
+        .flex_1()
+        .min_w(t.field_medium())
+        .p(t.s_sm)
+        .rounded(t.r_md)
+        .bg(t.subtle)
+        .border_1()
+        .border_color(t.border)
+        .child(Icon::new(icon).small().text_color(t.muted_fg))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(t.s_xxs)
+                .min_w_0()
+                .child(div().text_token(&t.text_xs).text_color(t.muted_fg).child(label))
+                .child(
+                    div()
+                        .text_token(&t.text_sm)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(t.fg)
+                        .child(value),
+                ),
+        )
+}
 
-        // ---------- 流水线横幅 ----------
+/// 进度统计格。
+fn stat_tile(t: &Tokens, label: &'static str, value: String, value_color: Hsla) -> Div {
+    panel(t)
+        .flex_1()
+        .min_w(t.field_narrow())
+        .gap(t.s_xxs)
+        .child(
+            div()
+                .text_token(&t.text_lg)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(value_color)
+                .child(value),
+        )
+        .child(div().text_token(&t.text_xs).text_color(t.muted_fg).child(label))
+}
+
+// ==================== 工作台 pane ====================
+
+impl TranslatorApp {
+    fn render_workbench(&mut self, t: &Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let cfg = self.collect_config(cx);
+        let app = cx.entity();
+
+        // ---------- 流水线摘要 ----------
         let enhancements = {
             let mut items: Vec<&str> = Vec::new();
             if cfg.refine_enabled {
@@ -759,902 +753,1215 @@ impl TranslatorApp {
             mtool_core::lang::lang_name(&cfg.source_lang),
             mtool_core::lang::lang_name(&cfg.target_lang)
         );
-        let ribbon = hero_card(c)
-            .child(glow(260., c.glow_a, -120., -70.))
-            .child(glow(180., c.glow_b, 40., 190.))
+        let output_suffix = if cfg.output_suffix.trim().is_empty() {
+            ".translated.json".to_string()
+        } else {
+            cfg.output_suffix.clone()
+        };
+
+        let pipeline_card = card(t)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .gap_3()
+                    .gap(t.s_sm)
+                    .flex_wrap()
+                    .child(section_head(t, "本地化流水线", Some("从输入到输出的完整链路")))
+                    .children(
+                        self.doc_summary
+                            .as_ref()
+                            .map(|s| pill(format!("待译 {} 条 · 共 {} 条", s.pending, s.total), Tone::Info, t)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(t.s_sm)
+                    .child(meta_cell(t, "语言方向", lang_value, IconName::Languages))
+                    .child(meta_cell(t, "翻译引擎", engine_value, IconName::Cpu))
+                    .child(meta_cell(t, "智能增强", enhancements, IconName::Sparkles))
+                    .child(meta_cell(t, "输出文件", output_suffix, IconName::FileText)),
+            );
+
+        // ---------- 输入文件 ----------
+        let input_card = card(t)
+            .child(section_head(
+                t,
+                "输入文件",
+                Some("MTool 导出的 ManualTransFile.json 或已有译文 JSON"),
+            ))
+            .child(Input::new(&self.input_path).w_full())
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s_sm)
                     .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(div().text_size(px(14.)).text_color(c.accent).child("✦"))
-                            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text).child("本地化流水线"))
-                            .child(div().text_size(px(11.5)).text_color(c.muted).child("从输入到输出的完整链路")),
+                        Button::new("pick-file")
+                            .primary()
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .label("选择文件")
+                            .on_click(cx.listener(|this, _, window, cx| this.choose_file(window, cx))),
                     )
-                    .children(self.doc_summary.as_ref().map(|s| {
-                        badge(format!("待译 {} 条 · 共 {} 条", s.pending, s.total), c.accent, c.panel.opacity(0.72), c)
-                    })),
+                    // 次要命令收进 DropdownMenu（触发按钮常驻可见）
+                    .child(
+                        Button::new("input-more")
+                            .outline()
+                            .label("更多")
+                            .icon(Icon::new(IconName::Ellipsis))
+                            .dropdown_menu({
+                                let app = app.clone();
+                                move |menu, _window, _cx| {
+                                    let a = app.clone();
+                                    menu.item(
+                                        PopupMenuItem::new("读取统计")
+                                            .icon(Icon::new(IconName::RefreshCw))
+                                            .on_click(move |_, window, cx| {
+                                                let a = a.clone();
+                                                a.update(cx, |this, cx| {
+                                                    this.refresh_file_summary(window, cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                }
+                            }),
+                    ),
+            )
+            .child(match self.file_summary.clone() {
+                Some(summary) if summary.starts_with("读取失败") => state_note(Tone::Danger, summary, t),
+                Some(summary) => state_note(Tone::Success, summary, t),
+                None => state_note(
+                    Tone::Neutral,
+                    "选择文件后点击「更多 → 读取统计」，可查看条目数、已译/待译与预估费用。",
+                    t,
+                ),
+            });
+
+        // ---------- 翻译配置 ----------
+        let engine_note = format!(
+            "模型 {} · 端点 {}",
+            if cfg.engine.model.is_empty() { "—" } else { cfg.engine.model.as_str() },
+            if cfg.engine.base_url.is_empty() { "—" } else { cfg.engine.base_url.as_str() },
+        );
+        let config_card = card(t)
+            .child(section_head(t, "翻译配置", Some("语言方向、当前引擎与并发参数")))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(t.s_md)
+                    .items_end()
+                    .child(field("源语言", Select::new(&self.source_select).w_full(), t))
+                    .child(field("目标语言", Select::new(&self.target_select).w_full(), t)),
             )
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_2()
-                    .child(stage_chip("文", "语言方向", lang_value, c))
-                    .child(connector(c))
-                    .child(stage_chip("译", "翻译引擎", engine_value, c))
-                    .child(connector(c))
-                    .child(stage_chip("✦", "智能增强", enhancements, c))
-                    .child(connector(c))
-                    .child(stage_chip(
-                        "▤",
-                        "输出文件",
-                        if cfg.output_suffix.trim().is_empty() {
-                            ".translated.json".to_string()
-                        } else {
-                            cfg.output_suffix.clone()
-                        },
-                        c,
-                    )),
-            );
-
-        let body = div()
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap_5()
-            // ================= 左栏：配置 =================
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_5()
-                    .flex_1()
-                    .min_w_0()
-                    // 输入文件
+                    .justify_between()
+                    .gap(t.s_md)
+                    .p(t.s_md)
+                    .rounded(t.r_lg)
+                    .bg(t.subtle)
+                    .border_1()
+                    .border_color(t.border)
                     .child(
-                        card(c)
-                            .child(section_head("▤", "输入文件", Some("MTool 导出的 ManualTransFile.json 或已有译文 JSON"), c))
-                            .child(Input::new(&self.input_path).w_full())
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(t.s_xxs)
+                            .min_w_0()
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(
-                                        Button::new("pick-file")
-                                            .primary()
-                                            .label("选择文件")
-                                            .on_click(cx.listener(|this, _, window, cx| this.choose_file(window, cx))),
-                                    )
-                                    .child(
-                                        Button::new("scan-file")
-                                            .outline()
-                                            .label("读取统计")
-                                            .on_click(cx.listener(|this, _, window, cx| this.refresh_file_summary(window, cx))),
-                                    ),
+                                    .text_token(&t.text_sm)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.fg)
+                                    .child(format!(
+                                        "{} · 并发 {}",
+                                        cfg.engine.kind.display_name(),
+                                        cfg.max_workers
+                                    )),
                             )
-                            .child(match self.file_summary.clone() {
-                                Some(summary) => inset(c)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(dot(c.success))
-                                            .child(div().text_size(px(12.)).text_color(c.text).child(summary)),
-                                    )
-                                    .into_any_element(),
-                                None => div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(dot(c.faint))
-                                    .child(hint("选择文件后点击「读取统计」，可查看条目数、已译/待译与预估费用。", c))
-                                    .into_any_element(),
-                            }),
+                            .child(hint(engine_note, t)),
                     )
-                    // 翻译配置
                     .child(
-                        card(c)
-                            .child(section_head("◈", "翻译配置", Some("语言方向、当前引擎与并发参数"), c))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_3()
-                                    .items_end()
-                                    .child(field("源语言", Select::new(&self.source_select).w_full(), c))
-                                    .child(field("目标语言", Select::new(&self.target_select).w_full(), c)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .p_3()
-                                    .rounded(px(12.))
-                                    .bg(grad(115., c.accent.opacity(0.12), c.accent2.opacity(0.06)))
-                                    .border_1()
-                                    .border_color(c.accent.opacity(0.26))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_3()
-                                            .min_w_0()
-                                            .child(icon_tile_sm("译", c.accent, c.accent2, c))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.))
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(c.text)
-                                                            .child(format!(
-                                                                "{} · 并发 {}",
-                                                                cfg.engine.kind.display_name(),
-                                                                cfg.max_workers
-                                                            )),
-                                                    )
-                                                    .child(hint(
-                                                        format!(
-                                                            "模型 {} · 端点 {}",
-                                                            if cfg.engine.model.is_empty() { "—" } else { cfg.engine.model.as_str() },
-                                                            if cfg.engine.base_url.is_empty() { "—" } else { cfg.engine.base_url.as_str() },
-                                                        ),
-                                                        c,
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new("goto-engine")
-                                            .outline()
-                                            .small()
-                                            .label("配置引擎")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.page = Page::Engine;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            )
-                            .child(divider(c))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_3()
-                                    .child(col_field("并发数", Input::new(&self.workers_input).w_full(), 122., c))
-                                    .child(col_field("最大重试", Input::new(&self.retry_input).w_full(), 122., c))
-                                    .child(col_field("单条分段字符数", Input::new(&self.chunk_input).w_full(), 138., c))
-                                    .child(col_field("LLM 批量条数", Input::new(&self.batch_input).w_full().disabled(!self.batch_enabled), 122., c)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_3()
-                                    .child(
-                                        Switch::new("batch-enabled")
-                                            .checked(self.batch_enabled)
-                                            .label("批量翻译模式")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.batch_enabled = *checked;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(hint("一次请求翻译多条，适合 LLM 引擎；其余引擎自动逐条。", c)),
-                            )
-                            .child(divider(c))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap_5()
-                                    .items_center()
-                                    .child(
-                                        Checkbox::new("protect-ph")
-                                            .checked(self.protect_cb)
-                                            .label("保护占位符（{name}、%s、$var 等）")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.protect_cb = *checked;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new("cache-on")
-                                            .checked(self.cache_cb)
-                                            .label("使用翻译缓存")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.cache_cb = *checked;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        Checkbox::new("resume-on")
-                                            .checked(self.resume_cb)
-                                            .label("断点续译")
-                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                this.resume_cb = *checked;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    // 高级流程
-                    .child(
-                        card(c)
-                            .child(section_head("✦", "高级流程", Some("多引擎并行、LLM 精修与 Embedding 智能免翻"), c))
-                            // 双引擎
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .p_4()
-                                    .rounded(px(12.))
-                                    .bg(c.panel_alt)
-                                    .border_1()
-                                    .border_color(c.border)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_3()
-                                            .child(icon_tile_sm("⇄", c.cyan, c.accent, c))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(
-                                                        Switch::new("dual-enabled")
-                                                            .checked(self.dual_cb)
-                                                            .label("双引擎 A/B 并行")
-                                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                                this.dual_cb = *checked;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(hint("偶数条走引擎 A、奇数条走引擎 B，共享同一 Prompt Cache 身份并发翻译。", c)),
-                                            ),
-                                    )
-                                    .children(self.dual_cb.then(|| {
-                                        inset(c)
-                                            .child(
-                                                div().flex().flex_row().flex_wrap().gap_3().items_end()
-                                                    .child(field("引擎 B 类型", Select::new(&self.engine_b_select).w_full(), c))
-                                                    .child(col_field("并发", Input::new(&self.b_workers_input).w_full(), 100., c))
-                                                    .child(col_field("批量条数", Input::new(&self.b_batch_input).w_full(), 100., c)),
-                                            )
-                                            .child(
-                                                div().flex().flex_row().gap_3()
-                                                    .child(field("API Key", Input::new(&self.b_api_key_input).w_full(), c))
-                                                    .child(field("模型", Input::new(&self.b_model_input).w_full(), c)),
-                                            )
-                                            .child(
-                                                div().flex().flex_row().gap_3()
-                                                    .child(field("Base URL", Input::new(&self.b_base_url_input).w_full(), c))
-                                                    .child(field("账号标识（按需）", Input::new(&self.b_api_id_input).w_full(), c)),
-                                            )
-                                    })),
-                            )
-                            // 精修
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .p_4()
-                                    .rounded(px(12.))
-                                    .bg(c.panel_alt)
-                                    .border_1()
-                                    .border_color(c.border)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_3()
-                                            .child(icon_tile_sm("✧", c.accent2, c.accent, c))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(
-                                                        Switch::new("refine-enabled")
-                                                            .checked(self.refine_cb)
-                                                            .label("LLM 精修低分译文")
-                                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                                this.refine_cb = *checked;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(hint("翻译完成后按质量分筛选低分译文，用 LLM 重新润色并校验后采纳。", c)),
-                                            ),
-                                    )
-                                    .children(self.refine_cb.then(|| {
-                                        inset(c)
-                                            .child(
-                                                div().flex().flex_row().flex_wrap().gap_3()
-                                                    .child(col_field("分数阈值", Input::new(&self.refine_threshold_input).w_full(), 110., c))
-                                                    .child(col_field("并发", Input::new(&self.refine_workers_input).w_full(), 100., c))
-                                                    .child(col_field("每批最大字符", Input::new(&self.refine_batch_chars_input).w_full(), 130., c)),
-                                            )
-                                            .child(
-                                                div().flex().flex_row().gap_3()
-                                                    .child(field("LLM Base URL", Input::new(&self.refine_base_input).w_full(), c))
-                                                    .child(field("API Key", Input::new(&self.refine_key_input).w_full(), c)),
-                                            )
-                                            .child(field("精修模型", Input::new(&self.refine_model_input).w_full(), c))
-                                            .child(field("精修提示词", Textarea::new(&self.refine_prompt_input).w_full().h(px(96.)), c))
-                                    })),
-                            )
-                            // Embedding 免翻
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_3()
-                                    .p_4()
-                                    .rounded(px(12.))
-                                    .bg(c.panel_alt)
-                                    .border_1()
-                                    .border_color(c.border)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_3()
-                                            .child(icon_tile_sm("◎", c.success, c.cyan, c))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap_1()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .child(
-                                                        Switch::new("embed-enabled")
-                                                            .checked(self.embed_cb)
-                                                            .label("Embedding 智能免翻")
-                                                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                                                this.embed_cb = *checked;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(hint("用 Ollama 向量模型识别资源名、内部标识符等无需翻译的条目并跳过。", c)),
-                                            ),
-                                    )
-                                    .children(self.embed_cb.then(|| {
-                                        inset(c).child(
-                                            div().flex().flex_row().flex_wrap().gap_3()
-                                                .child(field("Ollama 地址", Input::new(&self.embed_url_input).w_full(), c))
-                                                .child(field("Embedding 模型", Input::new(&self.embed_model_input).w_full(), c))
-                                                .child(col_field("相似度阈值", Input::new(&self.embed_threshold_input).w_full(), 110., c)),
-                                        )
-                                    })),
-                            )
-                            .child(hint("提示：语义校准（Embedding 源译相似度扫描）与 WebHook 通知在「设置」页配置。", c)),
+                        Button::new("goto-engine")
+                            .outline()
+                            .small()
+                            .icon(Icon::new(IconName::Settings2))
+                            .label("配置引擎")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.pane = Pane::Engine;
+                                cx.notify();
+                                window.focus(&this.focus_handle, cx);
+                            })),
                     ),
             )
-            // ================= 右栏：驾驶舱 =================
+            .child(divider(t))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap_5()
-                    .w(px(342.))
-                    .flex_shrink_0()
-                    // 任务进度
-                    .child({
-                        let total = self.progress.total.max(1);
-                        let percent = ((self.progress.done as f32 / total as f32) * 100.0).clamp(0.0, 100.0);
-                        let done = self.progress.done;
-                        let failed = self.progress.failed;
-                        let skipped = self.progress.skipped;
-                        hero_card(c)
-                            .child(glow(220., c.glow_a, -110., -70.))
-                            .child(glow(150., c.glow_b, 120., 200.))
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(t.s_md)
+                    .child(col_field(
+                        "并发数",
+                        Input::new(&self.workers_input).w_full(),
+                        t.field_narrow(),
+                        t,
+                    ))
+                    .child(col_field(
+                        "最大重试",
+                        Input::new(&self.retry_input).w_full(),
+                        t.field_narrow(),
+                        t,
+                    ))
+                    .child(col_field(
+                        "单条分段字符数",
+                        Input::new(&self.chunk_input).w_full(),
+                        t.field_medium(),
+                        t,
+                    ))
+                    .child(col_field(
+                        "LLM 批量条数",
+                        Input::new(&self.batch_input).w_full().disabled(!self.batch_enabled),
+                        t.field_narrow(),
+                        t,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s_md)
+                    .child(
+                        Switch::new("batch-enabled")
+                            .checked(self.batch_enabled)
+                            .label("批量翻译模式")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.batch_enabled = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(hint("一次请求翻译多条，适合 LLM 引擎；其余引擎自动逐条。", t)),
+            )
+            .child(divider(t))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(t.s_lg)
+                    .items_center()
+                    .child(
+                        Checkbox::new("protect-ph")
+                            .checked(self.protect_cb)
+                            .label("保护占位符（{name}、%s、$var 等）")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.protect_cb = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("cache-on")
+                            .checked(self.cache_cb)
+                            .label("使用翻译缓存")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.cache_cb = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("resume-on")
+                            .checked(self.resume_cb)
+                            .label("断点续译")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.resume_cb = *checked;
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        // ---------- 高级流程 ----------
+        let advanced_card = card(t)
+            .child(section_head(
+                t,
+                "高级流程",
+                Some("多引擎并行、LLM 精修与 Embedding 智能免翻"),
+            ))
+            // 双引擎
+            .child(
+                panel(t)
+                    .child(
+                        Switch::new("dual-enabled")
+                            .checked(self.dual_cb)
+                            .label("双引擎 A/B 并行")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.dual_cb = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(hint("偶数条走引擎 A、奇数条走引擎 B，共享同一 Prompt Cache 身份并发翻译。", t))
+                    .children(self.dual_cb.then(|| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(t.s_md)
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(dot(c.accent))
-                                            .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text).child("任务进度")),
-                                    )
-                                    .child(badge(
-                                        format!("{done}/{}", self.progress.total),
-                                        c.muted,
-                                        c.panel.opacity(0.62),
-                                        c,
+                                    .flex_wrap()
+                                    .gap(t.s_md)
+                                    .items_end()
+                                    .child(field(
+                                        "引擎 B 类型",
+                                        Select::new(&self.engine_b_select).w_full(),
+                                        t,
+                                    ))
+                                    .child(col_field(
+                                        "并发",
+                                        Input::new(&self.b_workers_input).w_full(),
+                                        t.field_narrow(),
+                                        t,
+                                    ))
+                                    .child(col_field(
+                                        "批量条数",
+                                        Input::new(&self.b_batch_input).w_full(),
+                                        t.field_narrow(),
+                                        t,
                                     )),
                             )
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .items_end()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .text_size(px(44.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(c.accent)
-                                            .child(format!("{percent:.0}%")),
-                                    )
-                                    .child(div().pb_2().text_size(px(11.5)).text_color(c.muted).child("整体完成度")),
+                                    .gap(t.s_md)
+                                    .child(field("API Key", Input::new(&self.b_api_key_input).w_full(), t))
+                                    .child(field("模型", Input::new(&self.b_model_input).w_full(), t)),
                             )
-                            .child(Progress::new("job-progress").value(percent).w_full())
-                            .child(div().text_size(px(12.)).text_color(c.muted).child(self.status_text.clone()))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .flex_wrap()
-                                    .gap_2()
-                                    .child(stat_tile("失败", failed.to_string(), if failed > 0 { c.error } else { c.text }, c))
-                                    .child(stat_tile("跳过", skipped.to_string(), c.text, c))
-                                    .child(stat_tile("缓存命中", self.progress.cache_hits.to_string(), c.cyan, c))
-                                    .child(stat_tile("速率（条/秒）", format!("{:.2}", self.progress.rate_per_sec), c.accent2, c)),
+                                    .gap(t.s_md)
+                                    .child(field("Base URL", Input::new(&self.b_base_url_input).w_full(), t))
+                                    .child(field("账号标识（按需）", Input::new(&self.b_api_id_input).w_full(), t)),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(hint(format!(
-                                        "已译字符 {} · 用时 {:.1}s · 预计剩余 {}",
-                                        self.progress.translated_chars,
-                                        self.progress.elapsed_ms as f64 / 1000.0,
-                                        match self.progress.eta_secs {
-                                            Some(eta) => format!("{}分{}秒", eta / 60, eta % 60),
-                                            None => "—".to_string(),
-                                        }
-                                    ), c))
-                                    .children(self.progress.dual.then(|| {
-                                        hint(format!(
-                                            "引擎 A {}/失败{} · 引擎 B {}/失败{}",
-                                            self.progress.a_done, self.progress.a_failed,
-                                            self.progress.b_done, self.progress.b_failed
-                                        ), c)
-                                    }))
-                                    .children((self.progress.prompt_cache.requests > 0).then(|| {
-                                        hint(format!(
-                                            "Prompt Cache 命中率 {:.1}% · 输入 {} / 缓存读 {} / 输出 {} tokens",
-                                            self.progress.prompt_cache.hit_rate() * 100.0,
-                                            self.progress.prompt_cache.prompt,
-                                            self.progress.prompt_cache.cache_read,
-                                            self.progress.prompt_cache.completion,
-                                        ), c)
-                                    })),
-                            )
-                            .child(div().h(px(1.)).w_full().bg(c.accent.opacity(0.18)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_2()
-                                    .items_center()
-                                    .flex_wrap()
-                                    .child(
-                                        Button::new("start")
-                                            .primary()
-                                            .label(if self.job_running { "翻译中..." } else { "开始翻译" })
-                                            .disabled(self.job_running)
-                                            .on_click(cx.listener(|this, _, window, cx| this.start_translation(window, cx))),
-                                    )
-                                    .child(
-                                        Button::new("pause")
-                                            .outline()
-                                            .label(if self.job.as_ref().map(|j| j.is_paused()).unwrap_or(false) { "继续" } else { "暂停" })
-                                            .disabled(!self.job_running)
-                                            .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
-                                    )
-                                    .child(
-                                        Button::new("stop")
-                                            .danger()
-                                            .label("停止")
-                                            .disabled(!self.job_running)
-                                            .on_click(cx.listener(|this, _, _, cx| this.stop_translation(cx))),
-                                    ),
-                            )
-                            .child(
-                                Button::new("save")
-                                    .ghost()
-                                    .small()
-                                    .label("保存设置")
-                                    .on_click(cx.listener(|this, _, _, cx| this.save_config(cx))),
-                            )
-                            .children(self.summary.clone().map(|s| {
-                                glass(c)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap_2()
-                                            .child(dot(c.success))
-                                            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text).child("上次任务")),
-                                    )
-                                    .child(hint(format!(
-                                        "成功 {} · 失败 {} · 跳过 {} · 缓存 {} · 免翻 {} · 精修 {}",
-                                        s.success, s.failed, s.skipped, s.cache_hits, s.embed_skipped, s.refined
-                                    ), c))
-                                    .child(hint(format!(
-                                        "语义疑似 {} · Prompt Cache {:.1}% · 预估 ¥{:.4}",
-                                        s.semantic_issues,
-                                        s.prompt_cache.hit_rate() * 100.0,
-                                        s.cost_estimate
-                                    ), c))
-                                    .child(hint(
-                                        if s.output_path.is_empty() {
-                                            "输出：（已停止，未写出）".to_string()
-                                        } else {
-                                            format!("输出：{}", s.output_path)
-                                        },
-                                        c,
-                                    ))
-                            }))
-                    })
-                    // 终端风格日志
-                    .child({
-                        let log_color = |level: &LogLevel| match level {
-                            LogLevel::Info => c.term_text,
-                            LogLevel::Success => c.success,
-                            LogLevel::Warn => c.warn,
-                            LogLevel::Error => c.error,
-                        };
+                    })),
+            )
+            // LLM 精修
+            .child(
+                panel(t)
+                    .child(
+                        Switch::new("refine-enabled")
+                            .checked(self.refine_cb)
+                            .label("LLM 精修低分译文")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.refine_cb = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(hint("翻译完成后按质量分筛选低分译文，用 LLM 重新润色并校验后采纳。", t))
+                    .children(self.refine_cb.then(|| {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_3()
-                            .p_4()
-                            .rounded(px(16.))
-                            .border_1()
-                            .border_color(c.term_border)
-                            .bg(c.term_bg)
-                            .shadow_md()
+                            .gap(t.s_md)
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().w(px(9.)).h(px(9.)).rounded(px(5.)).bg(c.error))
-                                    .child(div().w(px(9.)).h(px(9.)).rounded(px(5.)).bg(c.warn))
-                                    .child(div().w(px(9.)).h(px(9.)).rounded(px(5.)).bg(c.success))
-                                    .child(div().ml_2().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.term_text).child("运行日志"))
-                                    .child(div().flex_1())
-                                    .child(
-                                        div()
-                                            .id("clear-log")
-                                            .cursor_pointer()
-                                            .px_2()
-                                            .py_1()
-                                            .rounded(px(999.))
-                                            .bg(rgb(0xffffff).opacity(0.07))
-                                            .border_1()
-                                            .border_color(rgb(0xffffff).opacity(0.10))
-                                            .text_size(px(11.))
-                                            .text_color(c.term_muted)
-                                            .hover(|style| style.bg(rgb(0xffffff).opacity(0.14)))
-                                            .child("清空")
-                                            .on_click(cx.listener(|this, _, _, cx| this.clear_logs(cx))),
-                                    ),
+                                    .flex_wrap()
+                                    .gap(t.s_md)
+                                    .child(col_field(
+                                        "分数阈值",
+                                        Input::new(&self.refine_threshold_input).w_full(),
+                                        t.field_narrow(),
+                                        t,
+                                    ))
+                                    .child(col_field(
+                                        "并发",
+                                        Input::new(&self.refine_workers_input).w_full(),
+                                        t.field_narrow(),
+                                        t,
+                                    ))
+                                    .child(col_field(
+                                        "每批最大字符",
+                                        Input::new(&self.refine_batch_chars_input).w_full(),
+                                        t.field_medium(),
+                                        t,
+                                    )),
                             )
-                            .child(div().h(px(1.)).w_full().bg(rgb(0xffffff).opacity(0.07)))
                             .child(
                                 div()
-                                    .id("log-scroll")
-                                    .w_full()
-                                    .h(px(230.))
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.log_scroll)
-                                    .font_family("Consolas")
-                                    .text_size(px(11.))
-                                    .children(if self.logs.is_empty() {
-                                        Some(div().text_size(px(12.)).text_color(c.term_muted).child("暂无日志 · 启动任务后将在此实时输出").into_any_element())
-                                    } else {
-                                        None
-                                    })
-                                    .children(
-                                        self.logs
-                                            .iter()
-                                            .skip(self.logs.len().saturating_sub(400))
-                                            .cloned()
-                                            .collect::<Vec<_>>()
-                                            .into_iter()
-                                            .map(|(level, line)| {
-                                                let color = log_color(&level);
-                                                div().text_color(color).child(line)
-                                            }),
-                                    ),
+                                    .flex()
+                                    .flex_row()
+                                    .gap(t.s_md)
+                                    .child(field("LLM Base URL", Input::new(&self.refine_base_input).w_full(), t))
+                                    .child(field("API Key", Input::new(&self.refine_key_input).w_full(), t)),
                             )
-                    }),
-            );
-        div().flex().flex_col().gap_5().child(ribbon).child(body)
-    }
-
-    fn render_engine(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let kind = self.config.engine.kind;
-        let model = if self.config.engine.model.is_empty() { "—".to_string() } else { self.config.engine.model.clone() };
-        let endpoint = if self.config.engine.base_url.is_empty() { "—".to_string() } else { self.config.engine.base_url.clone() };
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            // 引擎主视觉
+                            .child(field("精修模型", Input::new(&self.refine_model_input).w_full(), t))
+                            .child(field(
+                                "精修提示词",
+                                Textarea::new(&self.refine_prompt_input)
+                                    .w_full()
+                                    .h(t.prompt_editor_height()),
+                                t,
+                            ))
+                    })),
+            )
+            // Embedding 免翻
             .child(
-                hero_card(c)
-                    .child(glow(280., c.glow_a, -130., -80.))
-                    .child(glow(190., c.glow_b, 70., 220.))
+                panel(t)
+                    .child(
+                        Switch::new("embed-enabled")
+                            .checked(self.embed_cb)
+                            .label("Embedding 智能免翻")
+                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                this.embed_cb = *checked;
+                                cx.notify();
+                            })),
+                    )
+                    .child(hint("用 Ollama 向量模型识别资源名、内部标识符等无需翻译的条目并跳过。", t))
+                    .children(self.embed_cb.then(|| {
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(t.s_md)
+                            .child(field("Ollama 地址", Input::new(&self.embed_url_input).w_full(), t))
+                            .child(field(
+                                "Embedding 模型",
+                                Input::new(&self.embed_model_input).w_full(),
+                                t,
+                            ))
+                            .child(col_field(
+                                "相似度阈值",
+                                Input::new(&self.embed_threshold_input).w_full(),
+                                t.field_narrow(),
+                                t,
+                            ))
+                    })),
+            )
+            .child(hint("提示：语义校准（Embedding 源译相似度扫描）与 WebHook 通知在「设置」面板配置。", t));
+
+        // ---------- 右栏：任务进度 + 上次任务 + 运行日志 ----------
+        let total = self.progress.total.max(1);
+        let percent = ((self.progress.done as f32 / total as f32) * 100.0).clamp(0.0, 100.0);
+        let done = self.progress.done;
+        let failed = self.progress.failed;
+        let skipped = self.progress.skipped;
+        let (state_tone, state_label) = self.job_state();
+        let paused = self.job.as_ref().map(|j| j.is_paused()).unwrap_or(false);
+        let has_result = self.summary.is_some() || self.last_job_failed;
+        let start_label = if has_result { "重新翻译" } else { "开始翻译" };
+        let start_icon = if has_result { IconName::RotateCw } else { IconName::Play };
+        let status_line = if self.status_text == state_label {
+            state_label.to_string()
+        } else {
+            format!("{state_label} · {}", self.status_text)
+        };
+
+        let mut progress_card = card(t)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s_sm)
+                    .child(section_head(t, "任务进度", None))
+                    .child(pill(format!("{done}/{}", self.progress.total), Tone::Neutral, t)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_baseline()
+                    .gap(t.s_sm)
+                    .child(
+                        div()
+                            .text_token(&t.text_xl)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.fg)
+                            .child(format!("{percent:.0}%")),
+                    )
+                    .child(div().text_token(&t.text_xs).text_color(t.muted_fg).child("整体完成度")),
+            )
+            .child(Progress::new("job-progress").value(percent).w_full())
+            .child(state_note(state_tone, status_line, t))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(t.s_sm)
+                    .child(stat_tile(
+                        t,
+                        "失败",
+                        failed.to_string(),
+                        if failed > 0 { t.danger_fg } else { t.fg },
+                    ))
+                    .child(stat_tile(t, "跳过", skipped.to_string(), t.fg))
+                    .child(stat_tile(t, "缓存命中", self.progress.cache_hits.to_string(), t.fg))
+                    .child(stat_tile(
+                        t,
+                        "速率（条/秒）",
+                        format!("{:.2}", self.progress.rate_per_sec),
+                        t.fg,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(t.s_xxs)
+                    .child(hint(
+                        format!(
+                            "已译字符 {} · 用时 {:.1}s · 预计剩余 {}",
+                            self.progress.translated_chars,
+                            self.progress.elapsed_ms as f64 / 1000.0,
+                            match self.progress.eta_secs {
+                                Some(eta) => format!("{}分{}秒", eta / 60, eta % 60),
+                                None => "—".to_string(),
+                            }
+                        ),
+                        t,
+                    ))
+                    .children(self.progress.dual.then(|| {
+                        hint(
+                            format!(
+                                "引擎 A {}/失败{} · 引擎 B {}/失败{}",
+                                self.progress.a_done,
+                                self.progress.a_failed,
+                                self.progress.b_done,
+                                self.progress.b_failed
+                            ),
+                            t,
+                        )
+                    }))
+                    .children((self.progress.prompt_cache.requests > 0).then(|| {
+                        hint(
+                            format!(
+                                "Prompt Cache 命中率 {:.1}% · 输入 {} / 缓存读 {} / 输出 {} tokens",
+                                self.progress.prompt_cache.hit_rate() * 100.0,
+                                self.progress.prompt_cache.prompt,
+                                self.progress.prompt_cache.cache_read,
+                                self.progress.prompt_cache.completion,
+                            ),
+                            t,
+                        )
+                    })),
+            )
+            .child(divider(t));
+
+        // 每行只保留一个可见主操作：运行中显示「暂停/继续」；空闲显示「开始翻译/重新翻译」。
+        // 次要命令（停止任务 / 保存设置）收进「更多操作」下拉菜单。
+        if self.job_running {
+            let pause_label = if paused { "继续" } else { "暂停" };
+            let pause_icon = if paused { IconName::Play } else { IconName::Pause };
+            progress_card = progress_card
+                .child(
+                    Button::new("task-primary")
+                        .primary()
+                        .w_full()
+                        .icon(Icon::new(pause_icon))
+                        .label(pause_label)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_pause(cx))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s_sm)
+                        .child(
+                            Button::new("task-more")
+                                .outline()
+                                .small()
+                                .label("更多操作")
+                                .icon(Icon::new(IconName::Ellipsis))
+                                .dropdown_menu({
+                                    let app = app.clone();
+                                    move |menu, _window, _cx| {
+                                        let a_stop = app.clone();
+                                        let a_save = app.clone();
+                                        menu.item(
+                                            PopupMenuItem::new("停止任务")
+                                                .icon(Icon::new(IconName::Square))
+                                                .on_click(move |_, _window, cx| {
+                                                    let a = a_stop.clone();
+                                                    a.update(cx, |this, cx| {
+                                                        this.stop_translation(cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("保存设置")
+                                                .icon(Icon::new(IconName::Save))
+                                                .on_click(move |_, _window, cx| {
+                                                    let a = a_save.clone();
+                                                    a.update(cx, |this, cx| {
+                                                        this.save_config(cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                    }
+                                }),
+                        )
+                        .child(hint(if paused { "任务已暂停，点击「继续」恢复" } else { "任务运行中，可暂停或停止" }, t)),
+                );
+        } else {
+            progress_card = progress_card
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s_sm)
+                        .child(
+                            Button::new("task-primary")
+                                .primary()
+                                .flex_1()
+                                .icon(Icon::new(start_icon))
+                                .label(start_label)
+                                .on_click(cx.listener(|this, _, window, cx| this.start_translation(window, cx))),
+                        )
+                        .child(Kbd::label(if cfg!(target_os = "macos") { "⌘ Enter" } else { "Ctrl+Enter" })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(t.s_sm)
+                        .child(
+                            Button::new("task-more")
+                                .outline()
+                                .small()
+                                .label("更多操作")
+                                .icon(Icon::new(IconName::Ellipsis))
+                                .dropdown_menu({
+                                    let app = app.clone();
+                                    move |menu, _window, _cx| {
+                                        let a_save = app.clone();
+                                        menu.item(
+                                            PopupMenuItem::new("保存设置")
+                                                .icon(Icon::new(IconName::Save))
+                                                .on_click(move |_, _window, cx| {
+                                                    let a = a_save.clone();
+                                                    a.update(cx, |this, cx| {
+                                                        this.save_config(cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                    }
+                                }),
+                        )
+                        .child(hint("开始前可在「更多操作」中保存当前配置", t)),
+                );
+        }
+
+        // 上次任务摘要：复制摘要按钮常驻可见（对应「复制译文」类关键操作）。
+        let summary_block = self.summary.clone().map(|s| {
+            let cancelled = s.output_path.is_empty();
+            let tone = if cancelled || s.failed > 0 { Tone::Warning } else { Tone::Success };
+            let badge_label = if cancelled {
+                "已停止"
+            } else if s.failed > 0 {
+                "部分失败"
+            } else {
+                "成功"
+            };
+            panel(t)
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s_sm)
+                        .child(dot(tone.raw(t), t))
+                        .child(
+                            div()
+                                .text_token(&t.text_sm)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.fg)
+                                .child("上次任务"),
+                        )
+                        .child(pill(badge_label, tone, t)),
+                )
+                .child(hint(
+                    format!(
+                        "成功 {} · 失败 {} · 跳过 {} · 缓存 {} · 免翻 {} · 精修 {}",
+                        s.success, s.failed, s.skipped, s.cache_hits, s.embed_skipped, s.refined
+                    ),
+                    t,
+                ))
+                .child(hint(
+                    format!(
+                        "语义疑似 {} · Prompt Cache {:.1}% · 预估 ¥{:.4}",
+                        s.semantic_issues,
+                        s.prompt_cache.hit_rate() * 100.0,
+                        s.cost_estimate
+                    ),
+                    t,
+                ))
+                .child(hint(
+                    if cancelled {
+                        "输出：（已停止，未写出）".to_string()
+                    } else {
+                        format!("输出：{}", s.output_path)
+                    },
+                    t,
+                ))
+                .child(
+                    Button::new("copy-summary")
+                        .outline()
+                        .small()
+                        .icon(Icon::new(IconName::Copy))
+                        .label("复制摘要")
+                        .on_click(cx.listener(|this, _, _, cx| this.copy_summary(cx))),
+                )
+        });
+
+        // 运行日志
+        let log_card = card(t)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s_sm)
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .justify_between()
-                            .gap_4()
+                            .gap(t.s_sm)
+                            .child(Icon::new(IconName::Terminal).small().text_color(t.muted_fg))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_4()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .w(px(46.))
-                                            .h(px(46.))
-                                            .flex_shrink_0()
-                                            .rounded(px(14.))
-                                            .bg(grad(135., c.accent, c.accent2))
-                                            .shadow_md()
-                                            .text_color(rgb(0xffffff))
-                                            .text_size(px(20.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child("译"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .min_w_0()
-                                            .child(div().text_size(px(11.)).text_color(c.muted).child("当前翻译引擎"))
-                                            .child(
-                                                div()
-                                                    .text_size(px(24.))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(c.text)
-                                                    .child(kind.display_name()),
-                                            )
-                                            .child(hint(format!("模型 {model} · 端点 {endpoint}"), c)),
-                                    ),
+                                    .text_token(&t.text_md)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.fg)
+                                    .child("运行日志"),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .gap_2()
-                                    .flex_shrink_0()
-                                    .child(
-                                        Button::new("test-conn")
-                                            .primary()
-                                            .label("测试连接")
-                                            .on_click(cx.listener(|this, _, window, cx| this.test_connection(window, cx))),
-                                    )
-                                    .child(
-                                        Button::new("warmup-cache")
-                                            .outline()
-                                            .label("缓存预热")
-                                            .on_click(cx.listener(|this, _, _, cx| this.warmup_prompt_cache(cx))),
-                                    ),
-                            ),
+                            .child(pill(format!("{} 条", self.logs.len()), Tone::Neutral, t)),
                     )
-                    .children(self.engine_msg.clone().map(|msg| {
-                        let (color, mark) = if msg.starts_with("连接成功") || msg.starts_with("缓存预热成功") {
-                            (c.success, "✓")
-                        } else if msg.starts_with("连接失败") || msg.starts_with("缓存预热失败") {
-                            (c.error, "✕")
-                        } else if msg.starts_with("缓存预热已跳过") {
-                            (c.accent, "i")
-                        } else if msg.starts_with("正在") {
-                            (c.accent, "…")
-                        } else {
-                            (c.warn, "!")
-                        };
+                    .child(
+                        Button::new("log-more")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::Ellipsis))
+                            .tooltip("日志操作")
+                            .dropdown_menu({
+                                let app = app.clone();
+                                move |menu, _window, _cx| {
+                                    let a_copy = app.clone();
+                                    let a_clear = app.clone();
+                                    menu.item(
+                                        PopupMenuItem::new("复制日志")
+                                            .icon(Icon::new(IconName::Copy))
+                                            .on_click(move |_, _window, cx| {
+                                                let a = a_copy.clone();
+                                                a.update(cx, |this, cx| {
+                                                    this.copy_logs(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("清空日志")
+                                            .icon(Icon::new(IconName::Trash))
+                                            .on_click(move |_, _window, cx| {
+                                                let a = a_clear.clone();
+                                                a.update(cx, |this, cx| {
+                                                    this.clear_logs(cx);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    )
+                                }
+                            }),
+                    ),
+            )
+            .child(divider(t))
+            .child(
+                div()
+                    .id("log-scroll")
+                    .w_full()
+                    .h(t.log_height())
+                    .overflow_y_scroll()
+                    .track_scroll(&self.log_scroll)
+                    .flex()
+                    .flex_col()
+                    .gap(t.s_xxs)
+                    .font_family(t.font_mono.clone())
+                    .text_token(&t.text_mono)
+                    .children(if self.logs.is_empty() {
+                        Some(
+                            empty_state(
+                                IconName::Terminal,
+                                "暂无日志 · 启动任务后将在此实时输出",
+                                t.log_height(),
+                                t,
+                            )
+                            .into_any_element(),
+                        )
+                    } else {
+                        None
+                    })
+                    .children(
+                        self.logs
+                            .iter()
+                            .skip(self.logs.len().saturating_sub(400))
+                            .map(|(level, line)| {
+                                let color = match level {
+                                    LogLevel::Info => t.fg,
+                                    LogLevel::Success => t.success_fg,
+                                    LogLevel::Warn => t.warning_fg,
+                                    LogLevel::Error => t.danger_fg,
+                                };
+                                div().text_color(color).child(line.clone())
+                            }),
+                    ),
+            );
+
+        div()
+            .id("workbench-pane")
+            .key_context("Workbench")
+            .flex()
+            .flex_col()
+            .gap(t.s_lg)
+            .child(pipeline_card)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_start()
+                    .gap(t.s_lg)
+                    // 左栏：配置
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(t.s_lg)
+                            .flex_1()
+                            .min_w_0()
+                            .child(input_card)
+                            .child(config_card)
+                            .child(advanced_card),
+                    )
+                    // 右栏：任务进度 / 上次任务 / 运行日志
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(t.s_lg)
+                            .w(t.aside_width())
+                            .flex_shrink_0()
+                            .child(progress_card)
+                            .children(summary_block)
+                            .child(log_card),
+                    ),
+            )
+    }
+}
+
+// ==================== 通用提示辅助 ====================
+
+/// 单行图标 + 说明文字（中性）。
+fn icon_hint(icon: IconName, text: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(t.s_xs)
+        .child(Icon::new(icon).xsmall().mt(t.s_xxs).text_color(t.muted_fg))
+        .child(div().flex_1().min_w_0().text_token(&t.text_xs).text_color(t.muted_fg).child(text.into()))
+}
+
+/// 术语技巧行：圆点 + 说明。
+fn tip_row(text: impl Into<SharedString>, t: &Tokens) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(t.s_sm)
+        .child(dot(t.muted_fg, t).mt(t.s_xs))
+        .child(div().flex_1().min_w_0().text_token(&t.text_sm).text_color(t.muted_fg).child(text.into()))
+}
+
+/// 引擎测试 / 缓存预热反馈：按消息前缀映射为统一的语义状态。
+fn engine_msg_note(msg: &str, t: &Tokens) -> Div {
+    let tone = if msg.starts_with("连接成功") || msg.starts_with("缓存预热成功") {
+        Tone::Success
+    } else if msg.starts_with("连接失败") || msg.starts_with("缓存预热失败") {
+        Tone::Danger
+    } else if msg.starts_with("缓存预热已跳过") {
+        Tone::Info
+    } else if msg.starts_with("正在") {
+        Tone::Running
+    } else {
+        Tone::Warning
+    };
+    state_note(tone, msg.to_string(), t)
+}
+
+fn quality_msg_note(msg: &str, t: &Tokens) -> Div {
+    let tone = if msg.contains("读取失败") {
+        Tone::Danger
+    } else if msg.starts_with("请先") {
+        Tone::Warning
+    } else {
+        Tone::Info
+    };
+    state_note(tone, msg.to_string(), t)
+}
+
+fn semantic_msg_note(msg: &str, t: &Tokens) -> Div {
+    let tone = if msg.contains("读取失败") {
+        Tone::Danger
+    } else if msg.starts_with("请先") || msg.contains("无法") {
+        Tone::Warning
+    } else if msg.contains("扫描中") {
+        Tone::Running
+    } else if msg.contains("完成") {
+        Tone::Success
+    } else {
+        Tone::Info
+    };
+    state_note(tone, msg.to_string(), t)
+}
+
+fn generic_msg_note(msg: &str, t: &Tokens) -> Div {
+    let tone = if msg.contains("失败") || msg.contains("错误") {
+        Tone::Danger
+    } else if msg.contains("正在") {
+        Tone::Running
+    } else if msg.contains("已保存") || msg.contains("成功") || msg.contains("完成") || msg.contains("已导入") || msg.contains("已导出") || msg.contains("已复制") || msg.contains("最新版本") || msg.contains("发现新版本") {
+        Tone::Success
+    } else if msg.contains("未发现") || msg.contains("暂无") {
+        Tone::Neutral
+    } else {
+        Tone::Info
+    };
+    state_note(tone, msg.to_string(), t)
+}
+
+// ==================== 引擎配置 pane ====================
+
+impl TranslatorApp {
+    fn render_engine(&mut self, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let kind = self.config.engine.kind;
+        let model = if self.config.engine.model.is_empty() {
+            "—".to_string()
+        } else {
+            self.config.engine.model.clone()
+        };
+        let endpoint = if self.config.engine.base_url.is_empty() {
+            "—".to_string()
+        } else {
+            self.config.engine.base_url.clone()
+        };
+        let app = cx.entity();
+
+        let overview = card(t)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s_md)
+                    .flex_wrap()
+                    .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
-                            .rounded(px(12.))
-                            .bg(color.opacity(0.10))
-                            .border_1()
-                            .border_color(color.opacity(0.26))
-                            .px_3()
-                            .py_2()
+                            .gap(t.s_md)
+                            .min_w_0()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .rounded(px(11.))
-                                    .bg(color.opacity(0.16))
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(color)
-                                    .child(mark),
-                            )
-                            .child(div().flex_1().min_w_0().text_size(px(12.)).text_color(c.text).child(msg))
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_2()
-                            .child(cap_chip("API Key", kind.need_api_key(), c))
-                            .child(cap_chip("API ID / 账号", kind.need_api_id(), c))
-                            .child(cap_chip("自定义模型", kind.need_model(), c))
-                            .child(cap_chip("Base URL", kind.need_base_url() || kind.need_base_url_optional(), c))
-                            .child(cap_chip("批量翻译", kind.supports_batch(), c))
-                            .child(badge(format!("推荐并发 {}", kind.recommended_workers()), c.accent, c.panel.opacity(0.62), c)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap_3()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(icon_tile_sm("◈", c.accent, c.accent2, c))
-                                    .child(hint("切换引擎类型会载入该引擎的推荐配置与并发数。", c)),
+                                    .w(t.logo_size())
+                                    .h(t.logo_size())
+                                    .flex_shrink_0()
+                                    .rounded(t.r_md)
+                                    .bg(t.primary)
+                                    .text_color(t.primary_fg)
+                                    .child(Icon::new(IconName::Cpu).small()),
                             )
                             .child(
                                 div()
                                     .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(icon_tile_sm("✦", c.accent2, c.accent, c))
-                                    .child(hint("「缓存预热」：Ollama 预加载模型；DeepSeek / TokenHub 先对齐 64-token 前缀再预热。", c)),
+                                    .flex_col()
+                                    .gap(t.s_xxs)
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_token(&t.text_xs)
+                                            .text_color(t.muted_fg)
+                                            .child("当前翻译引擎"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_token(&t.text_lg)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.fg)
+                                            .child(kind.display_name()),
+                                    )
+                                    .child(hint(format!("模型 {model} · 端点 {endpoint}"), t)),
                             ),
-                    ),
-            )
-            // 引擎选择与凭据
-            .child(
-                card(c)
-                    .child(section_head("◇", "引擎选择与凭据", Some("选择引擎后填写对应的 API Key、模型与端点"), c))
-                    .child(field("引擎类型", Select::new(&self.engine_select).w_full(), c))
-                    .children((kind == mtool_core::engine::EngineKind::Plugin).then(|| {
-                        hint(
-                            format!(
-                                "自定义插件引擎 ID：{}（在「设置 → 插件管理」查看插件目录与清单格式）",
-                                self.config.engine.plugin_id
-                            ),
-                            c,
-                        )
-                    }))
-                    .child(
-                        div().flex().flex_row().gap_3()
-                            .child(field("API Key", Input::new(&self.api_key_input).w_full(), c))
-                            .child(field("API ID / AppID / SecretId / Region（按引擎需要）", Input::new(&self.api_id_input).w_full(), c)),
                     )
-                    .child(
-                        div().flex().flex_row().gap_3()
-                            .child(field("模型名称（OpenAI 兼容 / Gemini / Ollama）", Input::new(&self.model_input).w_full(), c))
-                            .child(field("Base URL", Input::new(&self.base_url_input).w_full(), c)),
-                    )
-                    .child(
-                        div().flex().flex_row().gap_3()
-                            .child(field("邮箱（仅 MyMemory 可选）", Input::new(&self.email_input).w_full(), c))
-                            .child(col_field("超时秒数", Input::new(&self.timeout_input).w_full(), 150., c)),
-                    )
-                    .child(field(
-                        "CF Worker 代理池（逗号分隔，仅谷歌/必应使用，留空直连）",
-                        Input::new(&self.proxies_input).w_full(),
-                        c,
-                    ))
+                    // 单一主操作：测试连接；次要命令「缓存预热」收进「更多」下拉
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_2()
-                            .child(dot(c.success))
-                            .child(hint("Windows 下 API Key 等敏感字段经 DPAPI 加密（enc: 前缀）后保存在本机用户目录的 config.json 中，仅当前用户可解密。", c)),
+                            .gap(t.s_sm)
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("test-conn")
+                                    .primary()
+                                    .icon(Icon::new(IconName::Zap))
+                                    .label("测试连接")
+                                    .on_click(cx.listener(|this, _, window, cx| this.test_connection(window, cx))),
+                            )
+                            .child(
+                                Button::new("engine-more")
+                                    .outline()
+                                    .label("更多")
+                                    .icon(Icon::new(IconName::Ellipsis))
+                                    .dropdown_menu({
+                                        let app = app.clone();
+                                        move |menu, _window, _cx| {
+                                            let a = app.clone();
+                                            menu.item(
+                                                PopupMenuItem::new("缓存预热")
+                                                    .icon(Icon::new(IconName::RefreshCw))
+                                                    .on_click(move |_, _window, cx| {
+                                                        let a = a.clone();
+                                                        a.update(cx, |this, cx| {
+                                                            this.warmup_prompt_cache(cx);
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                            )
+                                        }
+                                    }),
+                            ),
                     ),
             )
-            // 引擎 B
+            .children(self.engine_msg.clone().map(|msg| engine_msg_note(&msg, t)))
             .child(
-                card(c)
-                    .child(section_head("⇄", "引擎 B", Some("双引擎 A/B 并行时使用：偶数条走 A，奇数条走 B"), c))
-                    .child(
-                        div().flex().flex_row().gap_3().items_end()
-                            .child(field("引擎 B 类型", Select::new(&self.engine_b_select).w_full(), c))
-                            .child(col_field("并发", Input::new(&self.b_workers_input).w_full(), 110., c))
-                            .child(col_field("批量条数", Input::new(&self.b_batch_input).w_full(), 110., c)),
-                    )
-                    .child(
-                        div().flex().flex_row().gap_3()
-                            .child(field("API Key", Input::new(&self.b_api_key_input).w_full(), c))
-                            .child(field("API ID / AppID / SecretId（按引擎需要）", Input::new(&self.b_api_id_input).w_full(), c)),
-                    )
-                    .child(
-                        div().flex().flex_row().gap_3()
-                            .child(field("模型名称", Input::new(&self.b_model_input).w_full(), c))
-                            .child(field("Base URL", Input::new(&self.b_base_url_input).w_full(), c)),
-                    ),
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .gap(t.s_sm)
+                    .child(cap_chip("API Key", kind.need_api_key(), t))
+                    .child(cap_chip("API ID / 账号", kind.need_api_id(), t))
+                    .child(cap_chip("自定义模型", kind.need_model(), t))
+                    .child(cap_chip(
+                        "Base URL",
+                        kind.need_base_url() || kind.need_base_url_optional(),
+                        t,
+                    ))
+                    .child(cap_chip("批量翻译", kind.supports_batch(), t))
+                    .child(pill(format!("推荐并发 {}", kind.recommended_workers()), Tone::Info, t)),
             )
             .child(
-                div().flex().flex_row().gap_2()
-                    .child(Button::new("engine-save").primary().label("保存设置").on_click(cx.listener(|this, _, _, cx| this.save_config(cx))))
-                    .child(Button::new("engine-back").outline().label("返回工作台").on_click(cx.listener(|this, _, _, cx| {
-                        this.page = Page::Workbench;
-                        cx.notify();
-                    }))),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(t.s_xs)
+                    .child(icon_hint(
+                        IconName::Info,
+                        "切换引擎类型会载入该引擎的推荐配置与并发数。",
+                        t,
+                    ))
+                    .child(icon_hint(
+                        IconName::Info,
+                        "「缓存预热」：Ollama 预加载模型；DeepSeek / TokenHub 先对齐 64-token 前缀再预热。",
+                        t,
+                    )),
+            );
+
+        let credentials = card(t)
+            .child(section_head(
+                t,
+                "引擎选择与凭据",
+                Some("选择引擎后填写对应的 API Key、模型与端点"),
+            ))
+            .child(field("引擎类型", Select::new(&self.engine_select).w_full(), t))
+            .children((kind == mtool_core::engine::EngineKind::Plugin).then(|| {
+                icon_hint(
+                    IconName::Puzzle,
+                    format!(
+                        "自定义插件引擎 ID：{}（在「设置 → 插件管理」查看插件目录与清单格式）",
+                        self.config.engine.plugin_id
+                    ),
+                    t,
+                )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(t.s_md)
+                    .child(field("API Key", Input::new(&self.api_key_input).w_full(), t))
+                    .child(field(
+                        "API ID / AppID / SecretId / Region（按引擎需要）",
+                        Input::new(&self.api_id_input).w_full(),
+                        t,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(t.s_md)
+                    .child(field(
+                        "模型名称（OpenAI 兼容 / Gemini / Ollama）",
+                        Input::new(&self.model_input).w_full(),
+                        t,
+                    ))
+                    .child(field("Base URL", Input::new(&self.base_url_input).w_full(), t)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(t.s_md)
+                    .items_end()
+                    .child(field(
+                        "邮箱（仅 MyMemory 可选）",
+                        Input::new(&self.email_input).w_full(),
+                        t,
+                    ))
+                    .child(col_field(
+                        "超时秒数",
+                        Input::new(&self.timeout_input).w_full(),
+                        t.field_medium(),
+                        t,
+                    )),
+            )
+            .child(field(
+                "CF Worker 代理池（逗号分隔，仅谷歌/必应使用，留空直连）",
+                Input::new(&self.proxies_input).w_full(),
+                t,
+            ))
+            .child(icon_hint(
+                IconName::ShieldCheck,
+                "Windows 下 API Key 等敏感字段经 DPAPI 加密（enc: 前缀）后保存在本机用户目录的 config.json 中，仅当前用户可解密。",
+                t,
+            ));
+
+        let engine_b = card(t)
+            .child(section_head(
+                t,
+                "引擎 B",
+                Some("双引擎 A/B 并行时使用：偶数条走 A，奇数条走 B"),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(t.s_md)
+                    .items_end()
+                    .child(field(
+                        "引擎 B 类型",
+                        Select::new(&self.engine_b_select).w_full(),
+                        t,
+                    ))
+                    .child(col_field(
+                        "并发",
+                        Input::new(&self.b_workers_input).w_full(),
+                        t.field_narrow(),
+                        t,
+                    ))
+                    .child(col_field(
+                        "批量条数",
+                        Input::new(&self.b_batch_input).w_full(),
+                        t.field_narrow(),
+                        t,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(t.s_md)
+                    .child(field("API Key", Input::new(&self.b_api_key_input).w_full(), t))
+                    .child(field(
+                        "API ID / AppID / SecretId（按引擎需要）",
+                        Input::new(&self.b_api_id_input).w_full(),
+                        t,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(t.s_md)
+                    .child(field("模型名称", Input::new(&self.b_model_input).w_full(), t))
+                    .child(field("Base URL", Input::new(&self.b_base_url_input).w_full(), t)),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(t.s_lg)
+            .child(overview)
+            .child(credentials)
+            .child(engine_b)
+            // 单一可见主操作：保存设置（pane 切换由侧栏导航承担，不提供「返回工作台」跳转按钮）
+            .child(
+                div().flex().flex_row().items_center().gap(t.s_sm).child(
+                    Button::new("engine-save")
+                        .primary()
+                        .icon(Icon::new(IconName::Save))
+                        .label("保存设置")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.save_config(cx);
+                            cx.notify();
+                        })),
+                ),
             )
     }
 
-    fn render_glossary(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    // ==================== 术语表 pane ====================
+
+    fn render_glossary(&mut self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let count = self.collect_config(cx).glossary_terms().len();
         div()
             .flex()
             .flex_row()
             .items_start()
-            .gap_5()
+            .gap(t.s_lg)
             // 编辑器
             .child(
-                card(c)
+                card(t)
                     .flex_1()
                     .min_w_0()
                     .child(
@@ -1663,18 +1970,34 @@ impl TranslatorApp {
                             .flex_row()
                             .items_center()
                             .justify_between()
-                            .gap_3()
-                            .child(section_head("≡", "术语表", Some("每行一条：原文=译文（也支持 Tab 分隔）；# 开头为注释"), c))
-                            .child(badge(format!("已解析 {count} 条"), c.accent, c.accent_soft, c)),
+                            .gap(t.s_sm)
+                            .flex_wrap()
+                            .child(section_head(
+                                t,
+                                "术语表",
+                                Some("每行一条：原文=译文（也支持 Tab 分隔）；# 开头为注释"),
+                            ))
+                            .child(pill(format!("已解析 {count} 条"), Tone::Info, t)),
                     )
-                    .child(Textarea::new(&self.glossary_input).w_full().h(px(430.)))
+                    .child(Textarea::new(&self.glossary_input).w_full().h(t.editor_height()))
                     .child(
-                        div().flex().flex_row().gap_3().items_center()
-                            .child(Button::new("glossary-save").primary().label("保存术语表").on_click(cx.listener(|this, _, _, cx| {
-                                this.save_config(cx);
-                                cx.notify();
-                            })))
-                            .child(hint("翻译时仅注入与当前文本相关的术语，同一任务内保持一致。", c)),
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(t.s_md)
+                            .flex_wrap()
+                            .child(
+                                Button::new("glossary-save")
+                                    .primary()
+                                    .icon(Icon::new(IconName::Save))
+                                    .label("保存术语表")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_config(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(hint("翻译时仅注入与当前文本相关的术语，同一任务内保持一致。", t)),
                     ),
             )
             // 右侧统计与提示
@@ -1682,135 +2005,231 @@ impl TranslatorApp {
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
-                    .w(px(320.))
+                    .gap(t.s_lg)
+                    .w(t.aside_width())
                     .flex_shrink_0()
                     .child(
-                        hero_card(c)
-                            .child(glow(220., c.glow_a, -110., -70.))
-                            .child(glow(150., c.glow_b, 110., 180.))
+                        card(t)
+                            .child(section_head(t, "术语生效统计", None))
                             .child(
                                 div()
                                     .flex()
                                     .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(icon_tile_sm("≡", c.accent, c.accent2, c))
-                                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text).child("术语生效统计")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_end()
-                                    .gap_2()
+                                    .items_baseline()
+                                    .gap(t.s_sm)
                                     .child(
                                         div()
-                                            .text_size(px(48.))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(c.accent)
+                                            .text_token(&t.text_xl)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.fg)
                                             .child(count.to_string()),
                                     )
-                                    .child(div().pb_2().text_size(px(12.)).text_color(c.muted).child("条术语已解析")),
+                                    .child(
+                                        div()
+                                            .text_token(&t.text_sm)
+                                            .text_color(t.muted_fg)
+                                            .child("条术语已解析"),
+                                    ),
                             )
-                            .child(hint("术语会在请求中作为上下文注入，帮助模型稳定译名、专有名词与角色名。", c)),
+                            .child(hint(
+                                "术语会在请求中作为上下文注入，帮助模型稳定译名、专有名词与角色名。",
+                                t,
+                            )),
                     )
                     .child(
-                        card(c)
-                            .child(section_head("✎", "格式与技巧", None, c))
+                        card(t)
+                            .child(section_head(t, "格式与技巧", None))
                             .child(
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap_3()
-                                    .child(
-                                        div().flex().flex_row().gap_2().items_start()
-                                            .child(dot(c.accent))
-                                            .child(hint("一行一条：原文=译文，例如「勇者 = 勇者」", c)),
-                                    )
-                                    .child(
-                                        div().flex().flex_row().gap_2().items_start()
-                                            .child(dot(c.accent2))
-                                            .child(hint("也支持 Tab 分隔：# 开头为注释行，自动忽略", c)),
-                                    )
-                                    .child(
-                                        div().flex().flex_row().gap_2().items_start()
-                                            .child(dot(c.cyan))
-                                            .child(hint("仅匹配当前文本中出现的原文条目，控制提示词长度", c)),
-                                    )
-                                    .child(
-                                        div().flex().flex_row().gap_2().items_start()
-                                            .child(dot(c.success))
-                                            .child(hint("同一翻译任务内术语保持一致；修改后需重新保存任务", c)),
-                                    ),
+                                    .gap(t.s_sm)
+                                    .child(tip_row("一行一条：原文=译文，例如「勇者 = 勇者」", t))
+                                    .child(tip_row("也支持 Tab 分隔：# 开头为注释行，自动忽略", t))
+                                    .child(tip_row("仅匹配当前文本中出现的原文条目，控制提示词长度", t))
+                                    .child(tip_row("同一翻译任务内术语保持一致；修改后需重新保存任务", t)),
                             ),
                     ),
             )
     }
 
-    fn render_quality(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
+    // ==================== 质量检测 pane ====================
+
+    fn render_quality(&mut self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let issues = self.quality_issues.clone();
         let semantic_issues = self.semantic_issues.clone();
 
-        let empty_state = |glyph: &'static str, text: &'static str, c: Colors| -> AnyElement {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .h(px(240.))
-                .w_full()
-                .child(div().text_size(px(28.)).text_color(c.faint.opacity(0.6)).child(glyph))
-                .child(hint(text, c))
-                .into_any_element()
-        };
+        let rule_card = card(t).flex_1().min_w_0()
+            .child(section_head(
+                t,
+                "规则质量检测",
+                Some("对当前输入文件执行规则扫描：换行丢失、译文过短、拒绝/错误模式、占位符丢失、英文/日语残留等。"),
+            ))
+            .child(
+                Button::new("run-quality")
+                    .primary()
+                    .icon(Icon::new(IconName::ScanSearch))
+                    .label("检测当前文件")
+                    .on_click(cx.listener(|this, _, _, cx| this.run_quality_check(cx))),
+            )
+            .children(self.quality_msg.clone().map(|msg| quality_msg_note(&msg, t)));
+
+        let semantic_card = card(t).flex_1().min_w_0()
+            .child(section_head(
+                t,
+                "语义校准扫描",
+                Some("汉字预检 + Embedding 相似度（0.75×余弦 + 0.25×汉字匹配度），仅列出 0.40 ≤ 相似度 < 阈值的疑似误译/未译条目。"),
+            ))
+            .child(
+                Button::new("run-semantic")
+                    .outline()
+                    .icon(Icon::new(IconName::ScanLine))
+                    .label(if self.semantic_running { "扫描中..." } else { "语义校准扫描" })
+                    .disabled(self.semantic_running)
+                    .on_click(cx.listener(|this, _, _, cx| this.run_semantic_scan(cx))),
+            )
+            .children(self.semantic_msg.clone().map(|msg| semantic_msg_note(&msg, t)))
+            .child(faint("阈值与向量模型在「设置 → 语义校准」中配置。", t));
+
+        let rule_list = card(t)
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s_sm)
+                    .child(section_head(t, "规则问题列表", None))
+                    .child(pill(
+                        format!("{} 条", issues.len()),
+                        if issues.is_empty() { Tone::Neutral } else { Tone::Warning },
+                        t,
+                    )),
+            )
+            .child(
+                div()
+                    .id("quality-list")
+                    .flex()
+                    .flex_col()
+                    .gap(t.s_sm)
+                    .h(t.list_height())
+                    .overflow_y_scroll()
+                    .track_scroll(&self.quality_scroll)
+                    .children(if issues.is_empty() {
+                        Some(
+                            empty_state(
+                                IconName::ListChecks,
+                                "暂无规则问题（点击「检测当前文件」）",
+                                t.list_height(),
+                                t,
+                            )
+                            .into_any_element(),
+                        )
+                    } else {
+                        None
+                    })
+                    .children(issues.iter().enumerate().map(|(idx, issue)| {
+                        panel(t)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(t.s_sm)
+                                    .child(pill(format!("#{}", idx + 1), Tone::Neutral, t))
+                                    .child(
+                                        div()
+                                            .text_token(&t.text_sm)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.warning_fg)
+                                            .child(issue.reason.clone()),
+                                    ),
+                            )
+                            .child(hint(format!("原文：{}", issue.source), t))
+                            .child(
+                                div()
+                                    .text_token(&t.text_sm)
+                                    .text_color(t.fg)
+                                    .child(format!("译文：{}", issue.target)),
+                            )
+                    })),
+            );
+
+        let semantic_list = card(t)
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s_sm)
+                    .child(section_head(t, "语义疑似列表", None))
+                    .child(pill(
+                        format!("{} 条", semantic_issues.len()),
+                        if semantic_issues.is_empty() { Tone::Neutral } else { Tone::Danger },
+                        t,
+                    )),
+            )
+            .child(
+                div()
+                    .id("semantic-list")
+                    .flex()
+                    .flex_col()
+                    .gap(t.s_sm)
+                    .h(t.list_height())
+                    .overflow_y_scroll()
+                    .track_scroll(&self.semantic_scroll)
+                    .children(if semantic_issues.is_empty() {
+                        Some(
+                            empty_state(
+                                IconName::ScanLine,
+                                "暂无语义疑似条目（点击「语义校准扫描」）",
+                                t.list_height(),
+                                t,
+                            )
+                            .into_any_element(),
+                        )
+                    } else {
+                        None
+                    })
+                    .children(semantic_issues.iter().enumerate().map(|(idx, issue)| {
+                        panel(t)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(t.s_sm)
+                                    .child(pill(format!("#{}", idx + 1), Tone::Neutral, t))
+                                    .child(pill(format!("相似度 {:.3}", issue.similarity), Tone::Danger, t)),
+                            )
+                            .child(hint(format!("原文：{}", issue.source), t))
+                            .child(
+                                div()
+                                    .text_token(&t.text_sm)
+                                    .text_color(t.fg)
+                                    .child(format!("译文：{}", issue.target)),
+                            )
+                    })),
+            );
 
         div()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap(t.s_lg)
             // 两个扫描入口
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_start()
-                    .gap_5()
-                    .child(
-                        card(c)
-                            .flex_1()
-                            .min_w_0()
-                            .child(section_head("✓", "规则质量检测", Some("对当前输入文件执行规则扫描：换行丢失、译文过短、拒绝/错误模式、占位符丢失、英文/日语残留等。"), c))
-                            .child(
-                                div().flex().flex_row().gap_3().items_center().flex_wrap()
-                                    .child(
-                                        Button::new("run-quality")
-                                            .primary()
-                                            .label("检测当前文件")
-                                            .on_click(cx.listener(|this, _, _, cx| this.run_quality_check(cx))),
-                                    )
-                                    .children(self.quality_msg.clone().map(|msg| hint(msg, c))),
-                            ),
-                    )
-                    .child(
-                        card(c)
-                            .flex_1()
-                            .min_w_0()
-                            .child(section_head("◎", "语义校准扫描", Some("汉字预检 + Embedding 相似度（0.75×余弦 + 0.25×汉字匹配度），仅列出 0.40 ≤ 相似度 < 阈值的疑似误译/未译条目。"), c))
-                            .child(
-                                div().flex().flex_row().gap_3().items_center().flex_wrap()
-                                    .child(
-                                        Button::new("run-semantic")
-                                            .outline()
-                                            .label(if self.semantic_running { "扫描中..." } else { "语义校准扫描" })
-                                            .disabled(self.semantic_running)
-                                            .on_click(cx.listener(|this, _, _, cx| this.run_semantic_scan(cx))),
-                                    )
-                                    .children(self.semantic_msg.clone().map(|msg| hint(msg, c))),
-                            )
-                            .child(faint("阈值与向量模型在「设置 → 语义校准」中配置。", c)),
-                    ),
+                    .gap(t.s_lg)
+                    .child(rule_card)
+                    .child(semantic_card),
             )
             // 结果双栏
             .child(
@@ -1818,497 +2237,677 @@ impl TranslatorApp {
                     .flex()
                     .flex_row()
                     .items_start()
-                    .gap_5()
-                    .child(
-                        card(c)
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(section_head("▤", "规则问题列表", None, c))
-                                    .child(badge(
-                                        format!("{} 条", issues.len()),
-                                        if issues.is_empty() { c.muted } else { c.warn },
-                                        if issues.is_empty() { c.panel_alt } else { c.warn.opacity(0.10) },
-                                        c,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("quality-list")
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .h(px(380.))
-                                    .overflow_y_scroll()
-                                    .children(if issues.is_empty() {
-                                        Some(empty_state("✓", "暂无规则问题（点击「检测当前文件」）", c))
-                                    } else {
-                                        None
-                                    })
-                                    .children(issues.iter().enumerate().map(|(idx, issue)| {
-                                        div()
-                                            .id(("issue", idx))
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .p_3()
-                                            .rounded(px(10.))
-                                            .border_1()
-                                            .border_color(c.border)
-                                            .bg(c.panel_alt)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(badge(format!("#{}", idx + 1), c.muted, c.panel, c))
-                                                    .child(div().text_size(px(12.)).text_color(c.warn).font_weight(FontWeight::SEMIBOLD).child(issue.reason.clone())),
-                                            )
-                                            .child(div().text_size(px(12.)).text_color(c.muted).child(format!("原文：{}", issue.source)))
-                                            .child(div().text_size(px(12.)).text_color(c.text).child(format!("译文：{}", issue.target)))
-                                    })),
-                            ),
-                    )
-                    .child(
-                        card(c)
-                            .flex_1()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(section_head("◎", "语义疑似列表", None, c))
-                                    .child(badge(
-                                        format!("{} 条", semantic_issues.len()),
-                                        if semantic_issues.is_empty() { c.muted } else { c.error },
-                                        if semantic_issues.is_empty() { c.panel_alt } else { c.error.opacity(0.10) },
-                                        c,
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("semantic-list")
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .h(px(380.))
-                                    .overflow_y_scroll()
-                                    .children(if semantic_issues.is_empty() {
-                                        Some(empty_state("◎", "暂无语义疑似条目（点击「语义校准扫描」）", c))
-                                    } else {
-                                        None
-                                    })
-                                    .children(semantic_issues.iter().enumerate().map(|(idx, issue)| {
-                                        div()
-                                            .id(("sem-issue", idx))
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .p_3()
-                                            .rounded(px(10.))
-                                            .border_1()
-                                            .border_color(c.border)
-                                            .bg(c.panel_alt)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(badge(format!("#{}", idx + 1), c.muted, c.panel, c))
-                                                    .child(badge(
-                                                        format!("相似度 {:.3}", issue.similarity),
-                                                        c.error,
-                                                        c.error.opacity(0.10),
-                                                        c,
-                                                    )),
-                                            )
-                                            .child(div().text_size(px(12.)).text_color(c.muted).child(format!("原文：{}", issue.source)))
-                                            .child(div().text_size(px(12.)).text_color(c.text).child(format!("译文：{}", issue.target)))
-                                    })),
-                            ),
-                    ),
+                    .gap(t.s_lg)
+                    .child(rule_list)
+                    .child(semantic_list),
             )
     }
+}
 
-    fn render_toolbox(&mut self, c: Colors, cx: &mut Context<Self>) -> Div {
-        let action_btn = |id: &'static str, label: &'static str, primary: bool, disabled: bool, cx: &mut Context<Self>, f: fn(&mut TranslatorApp, &mut Context<Self>)| {
-            let btn = if primary { Button::new(id).primary() } else { Button::new(id).outline() };
-            btn.small().label(label).disabled(disabled).on_click(cx.listener(move |this, _, _, cx| f(this, cx)))
-        };
+/// 工具箱操作按钮：固定为 Button 组件（箭头光标、Tab 可聚焦、Enter/Space 可触发）。
+fn tool_button(
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    disabled: bool,
+    action: fn(&mut TranslatorApp, &mut Context<TranslatorApp>),
+    cx: &mut Context<TranslatorApp>,
+) -> Button {
+    Button::new(id)
+        .primary()
+        .icon(Icon::new(icon))
+        .label(label)
+        .disabled(disabled)
+        .on_click(cx.listener(move |this, _, _, cx| action(this, cx)))
+}
+
+/// 工具箱「更多」下拉：把同一张工具卡的次要动作收进 DropdownMenu。
+fn tool_more_menu(
+    id: &'static str,
+    disabled: bool,
+    items: Vec<(&'static str, IconName, fn(&mut TranslatorApp, &mut Context<TranslatorApp>))>,
+    app: Entity<TranslatorApp>,
+) -> impl IntoElement {
+    Button::new(id)
+        .outline()
+        .icon(Icon::new(IconName::Ellipsis))
+        .label("更多")
+        .disabled(disabled)
+        .dropdown_menu(move |menu, _window, _cx| {
+            let mut menu = menu;
+            for (label, icon, action) in &items {
+                let a = app.clone();
+                let action = *action;
+                menu = menu.item(
+                    PopupMenuItem::new(*label)
+                        .icon(Icon::new(*icon))
+                        .on_click(move |_, _window, cx| {
+                            let a = a.clone();
+                            a.update(cx, |this, cx| {
+                                action(this, cx);
+                                cx.notify();
+                            });
+                        }),
+                );
+            }
+            menu
+        })
+}
+
+// ==================== 工具箱 pane ====================
+
+impl TranslatorApp {
+    fn render_toolbox(&mut self, t: &Tokens, cx: &mut Context<Self>) -> Div {
         let running = self.tool_running;
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            // 顶部横幅
+        let app = cx.entity();
+
+        let (tool_tone, tool_label) = if self.tool_running {
+            (Tone::Running, "运行中")
+        } else if let Some(msg) = &self.tool_msg {
+            if msg.contains("失败") || msg.contains("不存在") || msg.contains("请先") || msg.contains("请选择") {
+                (Tone::Warning, "需要处理")
+            } else if msg.contains("完成") || msg.contains("已恢复") {
+                (Tone::Success, "已完成")
+            } else {
+                (Tone::Info, "就绪")
+            }
+        } else {
+            (Tone::Neutral, "等待操作")
+        };
+
+        // 工具卡 1：识别与提取
+        let detect_card = card(t)
+            .flex_1()
+            .min_w(t.field_medium() * 2.0)
+            .child(section_head(t, "识别与提取", Some("识别引擎类型，提取游戏内可翻译文本")))
             .child(
-                hero_card(c)
-                    .child(glow(220., c.glow_a, 300., 560.))
-                    .child(glow(140., c.glow_b, 280., 760.))
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s_sm)
+                    .flex_wrap()
+                    .child(tool_button(
+                        "tool-detect",
+                        "识别引擎",
+                        IconName::Search,
+                        running,
+                        |a, cx| a.tool_detect(cx),
+                        cx,
+                    ))
+                    .child(tool_more_menu(
+                        "tool-detect-more",
+                        running,
+                        vec![
+                            ("文本提取", IconName::FileText, (|a: &mut TranslatorApp, cx: &mut Context<TranslatorApp>| a.tool_extract_text(cx)) as fn(&mut TranslatorApp, &mut Context<TranslatorApp>)),
+                            ("万能提取", IconName::WandSparkles, (|a: &mut TranslatorApp, cx: &mut Context<TranslatorApp>| a.tool_universal_extract(cx)) as fn(&mut TranslatorApp, &mut Context<TranslatorApp>)),
+                        ],
+                        app.clone(),
+                    )),
+            )
+            .child(faint(
+                "文本提取 → _mtool_output/extracted.json；万能提取 → _mtool_output/universal_template.json",
+                t,
+            ));
+
+        // 工具卡 2：内嵌与写回
+        let embed_card = card(t)
+            .flex_1()
+            .min_w(t.field_medium() * 2.0)
+            .child(section_head(t, "内嵌与写回", Some("RPG Maker 译文写回与万能本地化写回")))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s_sm)
+                    .flex_wrap()
+                    .child(tool_button(
+                        "tool-embed-rpg",
+                        "RPG 内嵌汉化",
+                        IconName::Package,
+                        running,
+                        |a, cx| a.tool_embed_rpgmaker(cx),
+                        cx,
+                    ))
+                    .child(tool_more_menu(
+                        "tool-embed-more",
+                        running,
+                        vec![
+                            ("恢复备份", IconName::Undo2, (|a: &mut TranslatorApp, cx: &mut Context<TranslatorApp>| a.tool_restore_rpgmaker(cx)) as fn(&mut TranslatorApp, &mut Context<TranslatorApp>)),
+                            ("万能写回", IconName::Layers, (|a: &mut TranslatorApp, cx: &mut Context<TranslatorApp>| a.tool_universal_inject(cx)) as fn(&mut TranslatorApp, &mut Context<TranslatorApp>)),
+                        ],
+                        app.clone(),
+                    )),
+            )
+            .child(faint(
+                "RPG 首次写回前自动备份到 _data_backup；万能写回输出到 _mtool_output/localized",
+                t,
+            ));
+
+        // 工具卡 3：Unity XUnity
+        let xunity_card = card(t)
+            .flex_1()
+            .min_w(t.field_medium() * 2.0)
+            .child(section_head(t, "Unity XUnity", Some("部署 BepInEx / AutoTranslator、注入译文并启动")))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s_sm)
+                    .flex_wrap()
+                    .child(tool_button(
+                        "tool-xunity",
+                        "部署并注入",
+                        IconName::Rocket,
+                        running,
+                        |a, cx| a.tool_xunity_deploy(cx),
+                        cx,
+                    ))
+                    .child(tool_more_menu(
+                        "tool-xunity-more",
+                        running,
+                        vec![(
+                            "启动游戏",
+                            IconName::Play,
+                            (|a: &mut TranslatorApp, cx: &mut Context<TranslatorApp>| a.tool_launch_game(cx)) as fn(&mut TranslatorApp, &mut Context<TranslatorApp>),
+                        )],
+                        app.clone(),
+                    )),
+            )
+            .child(faint(
+                "模板来自 plugins/xunity_template；非 ASCII 路径自动创建 junction 兼容入口",
+                t,
+            ));
+
+        let summary_card = card(t).child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(t.s_md)
+                .flex_wrap()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(t.s_xxs)
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_token(&t.text_md)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.fg)
+                                .child("Rust 原生工具箱"),
+                        )
+                        .child(
+                            div()
+                                .text_token(&t.text_xs)
+                                .text_color(t.muted_fg)
+                                .child("原 Python 插件已全部重写为 Rust：提取 / 内嵌汉化 / XUnity 注入 / 万能本地化与 XP3，全部在后台线程执行。"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(t.s_xs)
+                        .flex_wrap()
+                        .child(pill("提取器", Tone::Neutral, t))
+                        .child(pill("RPG 内嵌", Tone::Neutral, t))
+                        .child(pill("XUnity", Tone::Neutral, t))
+                        .child(pill("XP3", Tone::Neutral, t)),
+                ),
+        );
+
+        let paths_card = card(t)
+            .child(section_head(
+                t,
+                "游戏目录",
+                Some("选择游戏根目录；提取结果默认写入 _mtool_output，内嵌/写回操作会自动处理备份与原位覆写"),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(t.s_sm)
+                    .child(field(
+                        "游戏根目录（Unity / RPG Maker / 文本游戏均可）",
+                        Input::new(&self.tool_dir_input).w_full(),
+                        t,
+                    ))
+                    .child(
+                        Button::new("tool-choose-dir")
+                            .outline()
+                            .icon(Icon::new(IconName::FolderOpen))
+                            .label("选择目录")
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_tool_dir(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_end()
+                    .gap(t.s_sm)
+                    .child(field(
+                        "译文 JSON（RPG 内嵌 / XUnity 注入 / 万能写回时使用）",
+                        Input::new(&self.tool_trans_input).w_full(),
+                        t,
+                    ))
+                    .child(
+                        Button::new("tool-choose-trans")
+                            .outline()
+                            .icon(Icon::new(IconName::FileText))
+                            .label("选择 JSON")
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_tool_translation(cx))),
+                    ),
+            )
+            .child(faint(
+                "说明：原 Python 版依赖的 UnityPy / AssetRipper / pylivemaker 与第三方 SExtractor 规则未随迁，Rust 版内置引擎覆盖 Unity / RPGMV / JSON / CSV / TXT / Krkr_Reg 与未加密 XP3。",
+                t,
+            ));
+
+        let log_card = card(t)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s_sm)
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_center()
-                            .gap_3()
-                            .child(icon_tile("⚒", c.accent, c.accent2, c))
+                            .gap(t.s_sm)
+                            .child(Icon::new(IconName::Terminal).small().text_color(t.muted_fg))
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .child(div().text_size(px(17.)).font_weight(FontWeight::BOLD).text_color(c.text).child("Rust 原生工具箱"))
-                                    .child(div().text_size(px(12.)).text_color(c.muted).child("原 Python 插件已全部重写为 Rust：提取 / 内嵌汉化 / XUnity 注入 / 万能本地化与 XP3，全部在后台线程执行。")),
-                            )
-                            .child(div().flex_1())
-                            .child(badge("提取器", c.accent, c.accent_soft, c))
-                            .child(badge("RPG 内嵌", c.accent2, c.accent2.opacity(0.12), c))
-                            .child(badge("XUnity", c.cyan, c.cyan.opacity(0.12), c))
-                            .child(badge("XP3", c.success, c.success.opacity(0.12), c)),
-                    ),
+                                    .text_token(&t.text_md)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.fg)
+                                    .child("输出日志"),
+                            ),
+                    )
+                    .child(pill_with_dot(tool_label, tool_tone, t)),
             )
-            // 输入路径卡
+            .children(self.tool_msg.clone().map(|msg| state_note(tool_tone, msg, t)))
+            .child(divider(t))
             .child(
-                card(c)
-                    .child(section_head("▤", "游戏目录", Some("选择游戏根目录；提取结果默认写入 _mtool_output，内嵌/写回操作会自动处理备份与原位覆写"), c))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_end()
-                            .gap_3()
-                            .child(field("游戏根目录（Unity / RPG Maker / 文本游戏均可）", Input::new(&self.tool_dir_input).w_full(), c))
-                            .child(
-                                div().flex_shrink_0().child(
-                                    Button::new("tool-choose-dir").outline().small().label("选择目录")
-                                        .on_click(cx.listener(|this, _, _, cx| this.choose_tool_dir(cx))),
-                                ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_end()
-                            .gap_3()
-                            .child(field("译文 JSON（RPG 内嵌 / XUnity 注入 / 万能写回时使用）", Input::new(&self.tool_trans_input).w_full(), c))
-                            .child(
-                                div().flex_shrink_0().child(
-                                    Button::new("tool-choose-trans").outline().small().label("选择 JSON")
-                                        .on_click(cx.listener(|this, _, _, cx| this.choose_tool_translation(cx))),
-                                ),
-                            ),
-                    )
-                    .child(faint("说明：原 Python 版依赖的 UnityPy / AssetRipper / pylivemaker 与第三方 SExtractor 规则未随迁，Rust 版内置引擎覆盖 Unity / RPGMV / JSON / CSV / TXT / Krkr_Reg 与未加密 XP3。", c)),
-            )
-            // 三大工具卡
+                div()
+                    .id("tool-log-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap(t.s_xxs)
+                    .w_full()
+                    .h(t.tool_log_height())
+                    .overflow_y_scroll()
+                    .track_scroll(&self.tool_log_scroll)
+                    .font_family(t.font_mono.clone())
+                    .text_token(&t.text_mono)
+                    .children(if self.tool_logs.is_empty() {
+                        Some(
+                            empty_state(
+                                IconName::Terminal,
+                                "暂无输出 · 在上方选择工具开始执行",
+                                t.tool_log_height(),
+                                t,
+                            )
+                            .into_any_element(),
+                        )
+                    } else {
+                        None
+                    })
+                    .children(self.tool_logs.iter().cloned().map(|line| {
+                        let color = if line.contains("[错误]") {
+                            t.danger_fg
+                        } else if line.starts_with("[开始]") || line.contains("[提示]") {
+                            t.info_fg
+                        } else {
+                            t.fg
+                        };
+                        div().text_color(color).child(line)
+                    })),
+            );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(t.s_lg)
+            .child(summary_card)
+            .child(paths_card)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_start()
-                    .gap_5()
-                    .child(
-                        card(c)
-                            .flex_1()
-                            .min_w_0()
-                            .child(section_head("⌕", "识别与提取", Some("识别引擎类型，提取游戏内可翻译文本"), c))
-                            .child(
-                                div().flex().flex_col().gap_3()
-                                    .child(
-                                        div().flex().flex_row().gap_2().flex_wrap()
-                                            .child(action_btn("tool-detect", "识别引擎", true, running, cx, |a, cx| a.tool_detect(cx)))
-                                            .child(action_btn("tool-extract-text", "文本提取", false, running, cx, |a, cx| a.tool_extract_text(cx)))
-                                            .child(action_btn("tool-univ-extract", "万能提取", false, running, cx, |a, cx| a.tool_universal_extract(cx))),
-                                    )
-                                    .child(faint("文本提取 → _mtool_output/extracted.json；万能提取 → _mtool_output/universal_template.json", c)),
-                            ),
-                    )
-                    .child(
-                        card(c)
-                            .flex_1()
-                            .min_w_0()
-                            .child(section_head("⇄", "内嵌与写回", Some("RPG Maker 译文写回与万能本地化写回"), c))
-                            .child(
-                                div().flex().flex_col().gap_3()
-                                    .child(
-                                        div().flex().flex_row().gap_2().flex_wrap()
-                                            .child(action_btn("tool-embed-rpg", "RPG 内嵌汉化", true, running, cx, |a, cx| a.tool_embed_rpgmaker(cx)))
-                                            .child(action_btn("tool-restore-rpg", "恢复备份", false, running, cx, |a, cx| a.tool_restore_rpgmaker(cx)))
-                                            .child(action_btn("tool-univ-inject", "万能写回", false, running, cx, |a, cx| a.tool_universal_inject(cx))),
-                                    )
-                                    .child(faint("RPG 首次写回前自动备份到 _data_backup；万能写回输出到 _mtool_output/localized", c)),
-                            ),
-                    )
-                    .child(
-                        card(c)
-                            .flex_1()
-                            .min_w_0()
-                            .child(section_head("▶", "Unity XUnity", Some("部署 BepInEx / AutoTranslator、注入译文并启动"), c))
-                            .child(
-                                div().flex().flex_col().gap_3()
-                                    .child(
-                                        div().flex().flex_row().gap_2().flex_wrap()
-                                            .child(action_btn("tool-xunity", "部署并注入", true, running, cx, |a, cx| a.tool_xunity_deploy(cx)))
-                                            .child(action_btn("tool-launch", "启动游戏", false, running, cx, |a, cx| a.tool_launch_game(cx))),
-                                    )
-                                    .child(faint("模板来自 plugins/xunity_template；非 ASCII 路径自动创建 junction 兼容入口", c)),
-                            ),
-                    ),
+                    .gap(t.s_lg)
+                    .flex_wrap()
+                    .child(detect_card)
+                    .child(embed_card)
+                    .child(xunity_card),
             )
-            // 输出面板
+            .child(log_card)
+    }
+
+    // ==================== 设置 pane ====================
+
+    fn render_settings(&mut self, t: &Tokens, cx: &mut Context<Self>) -> Div {
+        let app = cx.entity();
+
+        let appearance_card = card(t)
+            .child(section_head(t, "外观与输出", None))
+            .child(
+                Switch::new("dark-mode")
+                    .checked(self.dark_mode)
+                    .label("深色模式")
+                    .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                        this.set_dark_mode(*checked, window, cx)
+                    })),
+            )
+            .child(field(
+                "输出文件后缀（默认 .translated.json）",
+                Input::new(&self.output_suffix_input).w_full(),
+                t,
+            ))
+            .child(
+                Button::new("settings-save")
+                    .primary()
+                    .icon(Icon::new(IconName::Save))
+                    .label("保存设置")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.save_config(cx);
+                        cx.notify();
+                    })),
+            )
+            .children(self.settings_msg.clone().map(|msg| generic_msg_note(&msg, t)));
+
+        let semantic_card = card(t)
+            .child(section_head(
+                t,
+                "语义校准",
+                Some("开启后翻译完成阶段自动执行语义校准，疑似问题条目会强制送入 LLM 精修"),
+            ))
+            .child(
+                Switch::new("semantic-enabled")
+                    .checked(self.semantic_cb)
+                    .label("翻译后自动语义校准扫描")
+                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                        this.semantic_cb = *checked;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(t.s_md)
+                    .items_end()
+                    .child(field("Ollama 地址", Input::new(&self.semantic_url_input).w_full(), t))
+                    .child(field(
+                        "Embedding 模型",
+                        Input::new(&self.semantic_model_input).w_full(),
+                        t,
+                    ))
+                    .child(col_field(
+                        "相似度阈值（默认 0.75）",
+                        Input::new(&self.semantic_threshold_input).w_full(),
+                        t.field_medium(),
+                        t,
+                    )),
+            );
+
+        let webhook_card = card(t)
+            .child(section_head(
+                t,
+                "WebHook 通知",
+                Some("任务结束后推送翻译结果；留空 URL 则不发送"),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(t.s_md)
+                    .child(field("WebHook URL", Input::new(&self.webhook_url_input).w_full(), t))
+                    .child(field(
+                        "类型（generic / dingtalk / wecom）",
+                        Input::new(&self.webhook_type_input).w_full(),
+                        t,
+                    )),
+            );
+
+        let update_card = card(t)
+            .child(section_head(
+                t,
+                "配置导入导出与更新",
+                Some("导出时 API Key 会替换为 ***；导入时 *** 自动保留当前密钥"),
+            ))
+            // 单一可见主操作：检查更新；导出 / 导入 / 打开发布页收进「更多」下拉
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s_sm)
+                    .child(
+                        Button::new("check-update")
+                            .primary()
+                            .icon(Icon::new(IconName::RefreshCw))
+                            .label("检查更新")
+                            .on_click(cx.listener(|this, _, _, cx| this.check_update(cx))),
+                    )
+                    .child({
+                        let has_url = self.update_url.is_some();
+                        Button::new("config-more")
+                            .outline()
+                            .label("更多")
+                            .icon(Icon::new(IconName::Ellipsis))
+                            .dropdown_menu({
+                                let app = app.clone();
+                                move |menu, _window, _cx| {
+                                    let a_export = app.clone();
+                                    let a_import = app.clone();
+                                    let a_open = app.clone();
+                                    let mut menu = menu
+                                        .item(
+                                            PopupMenuItem::new("导出配置（脱敏）")
+                                                .icon(Icon::new(IconName::Download))
+                                                .on_click(move |_, _window, cx| {
+                                                    let a = a_export.clone();
+                                                    a.update(cx, |this, cx| {
+                                                        this.export_config(cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("导入配置")
+                                                .icon(Icon::new(IconName::Upload))
+                                                .on_click(move |_, _window, cx| {
+                                                    let a = a_import.clone();
+                                                    a.update(cx, |this, cx| {
+                                                        this.choose_import_config(cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        );
+                                    if has_url {
+                                        menu = menu.item(
+                                            PopupMenuItem::new("打开发布页")
+                                                .icon(Icon::new(IconName::ExternalLink))
+                                                .on_click(move |_, _window, cx| {
+                                                    let a = a_open.clone();
+                                                    a.update(cx, |this, cx| {
+                                                        this.open_update_page(cx);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }
+                            })
+                    }),
+            )
+            .children(self.update_msg.clone().map(|msg| generic_msg_note(&msg, t)));
+
+        let plugins_card = card(t)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(t.s_sm)
+                    .child(section_head(t, "插件管理", None))
+                    .child(pill(format!("{} 个", self.plugin_infos.len()), Tone::Neutral, t)),
+            )
+            .child(hint(
+                "全部插件均为 Rust 原生可执行文件：plugins/<目录>/plugin.json 声明 id/name/kind(engine|tool)/command/args/timeout_secs；示例引擎走 stdin/stdout JSON 协议，「工具箱」面板可直接调用提取、内嵌与万能本地化。",
+                t,
+            ))
+            .children(self.plugin_msg.clone().map(|msg| generic_msg_note(&msg, t)))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .p_4()
-                    .rounded(px(16.))
-                    .border_1()
-                    .border_color(c.term_border)
-                    .bg(c.term_bg)
-                    .shadow_lg()
+                    .gap(t.s_sm)
+                    .children(if self.plugin_infos.is_empty() {
+                        Some(
+                            empty_state(
+                                IconName::Puzzle,
+                                "未发现插件（点击下方「刷新插件」重新扫描）",
+                                t.field_medium() * 2.0,
+                                t,
+                            )
+                            .into_any_element(),
+                        )
+                    } else {
+                        None
+                    })
+                    .children(self.plugin_infos.iter().map(|p| {
+                        let (icon, icon_color) = if p.legacy_python {
+                            (IconName::TriangleAlert, t.warning_fg)
+                        } else if p.kind == mtool_core::plugin::PluginKind::Engine {
+                            (IconName::Cpu, t.info_fg)
+                        } else {
+                            (IconName::Wrench, t.muted_fg)
+                        };
+                        let (kind_label, kind_tone) = if p.legacy_python {
+                            ("旧版 Python".to_string(), Tone::Warning)
+                        } else {
+                            (format!("{:?}", p.kind).to_lowercase(), Tone::Neutral)
+                        };
+                        panel(t)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(t.s_sm)
+                                    .child(Icon::new(icon).small().text_color(icon_color))
+                                    .child(
+                                        div()
+                                            .text_token(&t.text_sm)
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(t.fg)
+                                            .child(p.name.clone()),
+                                    )
+                                    .child(pill(kind_label, kind_tone, t)),
+                            )
+                            .child(hint(p.description.clone(), t))
+                            .child(faint(p.id.clone(), t))
+                    })),
+            )
+            // 单一可见操作：刷新插件
+            .child(
+                Button::new("refresh-plugins")
+                    .outline()
+                    .small()
+                    .icon(Icon::new(IconName::RefreshCw))
+                    .label("刷新插件")
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_plugins(cx))),
+            );
+
+        let storage_card = card(t)
+            .child(section_head(t, "存储位置", None))
+            .child(kv_row(
+                "配置文件",
+                mtool_app::AppConfig::config_path().display().to_string(),
+                t,
+            ))
+            .child(kv_row(
+                "翻译缓存",
+                mtool_app::AppConfig::cache_path().display().to_string(),
+                t,
+            ))
+            .child(kv_row(
+                "断点进度",
+                "输入文件同目录下的 <文件名>.progress.json".to_string(),
+                t,
+            ));
+
+        let about_card = card(t)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(t.s_sm)
+                    .child(dot(t.success, t))
                     .child(
                         div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(dot(if self.tool_running { c.warn } else { c.success }))
-                            .child(div().text_size(px(12.)).font_weight(FontWeight::SEMIBOLD).text_color(c.term_text).child("输出日志"))
-                            .child(div().flex_1())
-                            .child(div().text_size(px(11.)).text_color(c.term_muted).child(self.tool_msg.clone().unwrap_or_else(|| "等待操作".into()))),
-                    )
-                    .child(div().h(px(1.)).w_full().bg(rgb(0xffffff).opacity(0.07)))
-                    .child(
-                        div()
-                            .id("tool-log-scroll")
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .w_full()
-                            .h(px(190.))
-                            .overflow_y_scroll()
-                            .font_family("Consolas")
-                            .text_size(px(11.5))
-                            .children(if self.tool_logs.is_empty() {
-                                Some(div().text_color(c.term_muted).child("暂无输出 · 在上方选择工具开始执行").into_any_element())
-                            } else {
-                                None
-                            })
-                            .children(self.tool_logs.iter().cloned().map(|line| {
-                                let color = if line.starts_with('✖') || line.contains("[错误]") {
-                                    c.error
-                                } else if line.starts_with('▶') || line.contains("[提示]") {
-                                    c.cyan
-                                } else {
-                                    c.term_text
-                                };
-                                div().text_color(color).child(line)
-                            })),
+                            .text_token(&t.text_sm)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.fg)
+                            .child(format!("MTool Translator v{}", mtool_core::update::APP_VERSION)),
                     ),
             )
-    }
+            .child(hint("使用 Rust 与 GPUI（gpui-kit）重写自 Python 版 MTool-Translator-K。", t))
+            .child(hint(
+                "13 种内置引擎 + 命令插件引擎：谷歌、必应、MyMemory、百度、有道、DeepL、Azure、腾讯、阿里、IBM Watson、OpenAI 兼容、Gemini、Ollama、插件引擎。",
+                t,
+            ))
+            .child(faint(
+                "原 Python 插件已全部重构为 Rust（mtool-plugins：提取 / 内嵌 / XUnity / 万能本地化 / XP3），不再依赖 Python 运行时。",
+                t,
+            ));
 
-    fn render_settings(&mut self, _window: &mut Window, c: Colors, cx: &mut Context<Self>) -> Div {
         div()
             .flex()
             .flex_row()
             .items_start()
-            .gap_5()
+            .gap(t.s_lg)
             // 左列：常规设置
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
+                    .gap(t.s_lg)
                     .flex_1()
                     .min_w_0()
-                    // 外观与输出
-                    .child(
-                        card(c)
-                            .child(section_head("◐", "外观与输出", None, c))
-                            .child(
-                                Switch::new("dark-mode")
-                                    .checked(self.dark_mode)
-                                    .label("深色模式")
-                                    .on_click(cx.listener(|this, checked: &bool, window, cx| this.set_dark_mode(*checked, window, cx))),
-                            )
-                            .child(field("输出文件后缀（默认 .translated.json）", Input::new(&self.output_suffix_input).w_full(), c))
-                            .child(
-                                div().flex().flex_row().gap_2().items_center()
-                                    .child(Button::new("settings-save").primary().label("保存设置").on_click(cx.listener(|this, _, _, cx| this.save_config(cx))))
-                                    .children(self.settings_msg.clone().map(|msg| hint(msg, c))),
-                            ),
-                    )
-                    // 语义校准
-                    .child(
-                        card(c)
-                            .child(section_head("◎", "语义校准", Some("开启后翻译完成阶段自动执行语义校准，疑似问题条目会强制送入 LLM 精修"), c))
-                            .child(
-                                Switch::new("semantic-enabled")
-                                    .checked(self.semantic_cb)
-                                    .label("翻译后自动语义校准扫描")
-                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                        this.semantic_cb = *checked;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                div().flex().flex_row().gap_3()
-                                    .child(field("Ollama 地址", Input::new(&self.semantic_url_input).w_full(), c))
-                                    .child(field("Embedding 模型", Input::new(&self.semantic_model_input).w_full(), c))
-                                    .child(col_field("相似度阈值（默认 0.75）", Input::new(&self.semantic_threshold_input).w_full(), 170., c)),
-                            ),
-                    )
-                    // WebHook
-                    .child(
-                        card(c)
-                            .child(section_head("⇢", "WebHook 通知", Some("任务结束后推送翻译结果；留空 URL 则不发送"), c))
-                            .child(
-                                div().flex().flex_row().gap_3()
-                                    .child(field("WebHook URL", Input::new(&self.webhook_url_input).w_full(), c))
-                                    .child(field("类型（generic / dingtalk / wecom）", Input::new(&self.webhook_type_input).w_full(), c)),
-                            ),
-                    )
-                    // 配置与更新
-                    .child(
-                        card(c)
-                            .child(section_head("↻", "配置导入导出与更新", Some("导出时 API Key 会替换为 ***；导入时 *** 自动保留当前密钥"), c))
-                            .child(
-                                div().flex().flex_row().gap_2().flex_wrap().items_center()
-                                    .child(Button::new("export-cfg").outline().label("导出配置（脱敏）").on_click(cx.listener(|this, _, _, cx| this.export_config(cx))))
-                                    .child(Button::new("import-cfg").outline().label("导入配置").on_click(cx.listener(|this, _, _, cx| this.choose_import_config(cx))))
-                                    .child(Button::new("check-update").primary().label("检查更新").on_click(cx.listener(|this, _, _, cx| this.check_update(cx))))
-                                    .children(self.update_url.clone().map(|_| {
-                                        Button::new("open-update").outline().label("打开发布页").on_click(cx.listener(|this, _, _, cx| this.open_update_page(cx)))
-                                    })),
-                            )
-                            .children(self.update_msg.clone().map(|msg| hint(msg, c))),
-                    ),
+                    .child(appearance_card)
+                    .child(semantic_card)
+                    .child(webhook_card)
+                    .child(update_card),
             )
             // 右列：插件、存储与关于
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_5()
-                    .w(px(360.))
+                    .gap(t.s_lg)
+                    .w(t.aside_width())
                     .flex_shrink_0()
-                    // 插件管理
-                    .child(
-                        card(c)
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_3()
-                                    .child(section_head("⚙", "插件管理", None, c))
-                                    .child(Button::new("refresh-plugins").ghost().small().label("刷新").on_click(cx.listener(|this, _, _, cx| this.refresh_plugins(cx)))),
-                            )
-                            .child(hint("全部插件均为 Rust 原生可执行文件：plugins/<目录>/plugin.json 声明 id/name/kind(engine|tool)/command/args/timeout_secs；示例引擎走 stdin/stdout JSON 协议，「工具箱」页可直接调用提取、内嵌与万能本地化。", c))
-                            .children(self.plugin_msg.clone().map(|msg| hint(msg, c)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_2()
-                                    .children(if self.plugin_infos.is_empty() {
-                                        Some(inset(c).child(hint("未发现插件（可点击「刷新」重新扫描）", c)).into_any_element())
-                                    } else {
-                                        None
-                                    })
-                                    .children(self.plugin_infos.iter().enumerate().map(|(idx, p)| {
-                                        div()
-                                            .id(("plugin-row", idx))
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .p_3()
-                                            .rounded(px(12.))
-                                            .border_1()
-                                            .border_color(c.border)
-                                            .bg(c.panel_alt)
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(icon_tile_sm(
-                                                        if p.legacy_python {
-                                                            "◌"
-                                                        } else if p.kind == mtool_core::plugin::PluginKind::Engine {
-                                                            "译"
-                                                        } else {
-                                                            "⚙"
-                                                        },
-                                                        if p.legacy_python { c.warn } else { c.accent },
-                                                        c.accent2,
-                                                        c,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.))
-                                                            .text_color(if p.legacy_python { c.warn } else { c.text })
-                                                            .font_weight(FontWeight::SEMIBOLD)
-                                                            .child(p.name.clone()),
-                                                    )
-                                                    .child(badge(
-                                                        if p.legacy_python { "旧版 Python".to_string() } else { format!("{:?}", p.kind).to_lowercase() },
-                                                        if p.legacy_python { c.warn } else { c.accent },
-                                                        if p.legacy_python { c.warn.opacity(0.10) } else { c.accent_soft },
-                                                        c,
-                                                    )),
-                                            )
-                                            .child(div().text_size(px(12.)).text_color(c.muted).child(p.description.clone()))
-                                            .child(faint(p.id.clone(), c))
-                                    })),
-                            ),
-                    )
-                    // 存储位置
-                    .child(
-                        card(c)
-                            .child(section_head("▤", "存储位置", None, c))
-                            .child(kv_row("配置文件", mtool_app::AppConfig::config_path().display().to_string(), c))
-                            .child(kv_row("翻译缓存", mtool_app::AppConfig::cache_path().display().to_string(), c))
-                            .child(kv_row("断点进度", "输入文件同目录下的 <文件名>.progress.json".to_string(), c)),
-                    )
-                    // 关于
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .p_5()
-                            .rounded(px(16.))
-                            .border_1()
-                            .border_color(c.accent.opacity(0.25))
-                            .bg(grad(135., c.accent.opacity(0.12), c.accent2.opacity(0.06)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(dot(c.accent))
-                                    .child(div().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c.text).child("MTool Translator v2.1")),
-                            )
-                            .child(hint("使用 Rust 与 GPUI（gpui-kit）重写自 Python 版 MTool-Translator-K。", c))
-                            .child(hint("13 种内置引擎 + 命令插件引擎：谷歌、必应、MyMemory、百度、有道、DeepL、Azure、腾讯、阿里、IBM Watson、OpenAI 兼容、Gemini、Ollama、插件引擎。", c))
-                            .child(faint("原 Python 插件已全部重构为 Rust（mtool-plugins：提取 / 内嵌 / XUnity / 万能本地化 / XP3），不再依赖 Python 运行时。", c)),
-                    ),
+                    .child(plugins_card)
+                    .child(storage_card)
+                    .child(about_card),
             )
     }
 }
